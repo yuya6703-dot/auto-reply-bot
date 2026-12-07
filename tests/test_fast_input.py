@@ -124,6 +124,132 @@ check("送れたと返す", w._send_reply(d, TEXT) is True)
 check("送った文は、前の文字が混ざらず、入れた文だけ", d.sent == [TEXT], d.sent)
 check("遅いやり方を1回も呼ばない", not any(c.startswith("d.") for c in d.calls), d.calls)
 
+print("■ 入力のシート（「送る」）が遅れて開くとき（2026-12-07 本人「キーワードの自動貼り付けが途中で止まる」）")
+# 実機: 下の入力欄に文を入れると、GRAVITY は少し遅れて入力のシートを開く（ふだん約0.4秒。MuMu が重いと数秒）。
+# 以前は0.4秒後に1回だけ「送る」を探し、間に合わないとエンターキーに頼っていた。エンターは今選ばれている部品を押すので、
+# 入力欄でない部品が選ばれているとそれを押す（12/7: プロフィール CenterActivity が開き、文は送られずに残った）。
+# 下の欄の文が、開いたシートの欄に引き継がれないこともある（2026-10-24 の記録）
+
+
+class SlowSheetRoom:
+    """
+    音声ルームの下の入力欄（「送る」は無い）。文を入れると、読み取り sheet_after 回ぶんあとに入力のシートが開く
+    （None なら開かない）。carry=False なら、シートの欄は空で開く（文が引き継がれない）。focus は今選ばれている部品
+    （"bar"=下の入力欄・"avatar"=入力欄でない部品）。エンターを押すと: 入力欄でない部品が選ばれていれば、それを押して別の画面を開く。
+    入力欄が選ばれていれば、enter="other" なら別の画面・"send" なら送る・None なら何も起きない
+    """
+
+    def __init__(self, sheet_after=3, carry=True, focus="bar", enter=None):
+        self.sheet_after, self.carry, self.focus, self.enter = sheet_after, carry, focus, enter
+        self.bar, self.sheet, self.sheet_open, self.other = "", "", False, False
+        self.countdown = None
+        self.keys, self.sent = [], []
+
+    def __call__(self, **selector):
+        room = self
+
+        class Field:
+            def set_text(self, text, timeout=None):
+                if room.other or (room.focus != "bar" and not room.sheet_open):
+                    raise RuntimeError("UiObjectNotFoundError")
+                if room.sheet_open:
+                    room.sheet = text or ""
+                else:
+                    room.bar = text or ""
+                    if text and room.sheet_after is not None and room.countdown is None:
+                        room.countdown = room.sheet_after
+
+            def clear_text(self, timeout=None):
+                if room.sheet_open:
+                    room.sheet = ""
+                elif room.focus == "bar":
+                    room.bar = ""
+        return Field()
+
+    def dump_hierarchy(self, compressed=True):
+        if self.countdown is not None:
+            self.countdown -= 1
+            if self.countdown <= 0 and not self.sheet_open:
+                self.countdown, self.sheet_open = None, True
+                self.sheet = self.bar if self.carry else ""
+        if self.other:
+            return (f'<hierarchy><node class="android.widget.TextView" resource-id="{GRAVITY}:id/tvName" text="プロフィール" '
+                    f'package="{GRAVITY}" display-id="2" bounds="[0,100][540,160]" /></hierarchy>')
+        esc = lambda s: s.replace("&", "&amp;").replace('"', "&quot;").replace("\n", "&#10;") or "メッセージを送信"
+        if self.sheet_open:
+            return ('<hierarchy>'
+                    f'<node resource-id="{GRAVITY}:id/design_bottom_sheet" package="{GRAVITY}" display-id="2" bounds="[0,884][540,960]" />'
+                    f'<node class="android.widget.EditText" resource-id="{GRAVITY}:id/etText" text="{esc(self.sheet)}" '
+                    f'package="{GRAVITY}" display-id="2" bounds="[147,896][433,948]" focused="true" />'
+                    f'<node class="android.widget.TextView" resource-id="{GRAVITY}:id/btnSend" text="送る" '
+                    f'package="{GRAVITY}" display-id="2" bounds="[433,904][511,941]" clickable="true" /></hierarchy>')
+        return ('<hierarchy>'
+                f'<node class="android.widget.EditText" resource-id="{GRAVITY}:id/etText" text="{esc(self.bar)}" '
+                f'package="{GRAVITY}" display-id="2" bounds="[21,884][238,931]" focused="{str(self.focus == "bar").lower()}" '
+                'clickable="true" />'
+                f'<node class="android.widget.ImageView" resource-id="{GRAVITY}:id/ivPortrait" text="" package="{GRAVITY}" '
+                f'display-id="2" bounds="[460,40][520,100]" clickable="true" focused="{str(self.focus == "avatar").lower()}" />'
+                '</hierarchy>')
+
+    def shell(self, command):
+        command = str(command)
+        if "keyevent 66" in command:
+            self.keys.append(66)
+            if self.focus != "bar" or self.enter == "other":
+                self.other = True              # 選ばれていた部品を押して、別の画面が開いた
+            elif self.enter == "send":
+                self.sent.append(self.bar)
+                self.bar = ""
+        elif "tap" in command and self.sheet_open:
+            x, y = map(int, re.findall(r"tap (\d+) (\d+)", command)[0])
+            if 433 <= x <= 511 and 904 <= y <= 941:
+                self.sent.append(self.sheet)
+                self.sheet, self.sheet_open = "", False
+        return type("R", (), {"output": ""})()
+
+    def window_size(self):
+        return 540, 960
+
+
+def logged_worker():
+    logs = []
+    w = A.AutoReplyWorker(A.DatabaseManager(os.path.join(tempfile.mkdtemp(), "t.db")), logs.append)
+    w.db.save_setting("mumu_target_package", GRAVITY)
+    w._target_display = "2"
+    w._clipboard_paste_available = False
+    w._check_after_action = lambda d, what: None
+    w._close_keyboard_if_open = lambda d: None
+    return w, logs
+
+
+d = SlowSheetRoom(sheet_after=6)
+w, logs = logged_worker()
+check("シートが遅れて開いても、出るまで待って「送る」で送る", w._send_reply(d, TEXT) is True and d.sent == [TEXT], (d.sent, logs[-3:]))
+check("エンターキーには頼らない", d.keys == [], d.keys)
+
+d = SlowSheetRoom(sheet_after=2, carry=False)
+w, logs = logged_worker()
+check("開いたシートの欄に文が引き継がれなかったら、入れ直してから送る（空のまま送らない）",
+      w._send_reply(d, TEXT) is True and d.sent == [TEXT], (d.sent, logs[-3:]))
+check("入れ直したとログに出す", any("入れ直します" in m for m in logs), logs[-4:])
+
+d = SlowSheetRoom(sheet_after=None, focus="avatar")
+w, logs = logged_worker()
+w._set_focused_text = lambda dd, text: setattr(d, "bar", text) or True     # 下の欄に文は入った（選ばれているのは別の部品）
+check("シートが開かず、入力欄でない部品が選ばれていたら、エンターキーは押さない（その部品を押して別の画面を開かない）",
+      w._send_reply(d, TEXT) is False and d.keys == [] and not d.other, (d.keys, d.other, logs[-3:]))
+check("押さなかったとログに出す", any("エンターキーは押しませんでした" in m for m in logs), logs[-3:])
+
+d = SlowSheetRoom(sheet_after=None, focus="bar", enter="other")
+w, logs = logged_worker()
+check("入力欄が選ばれていてエンターを押したが、別の画面になったら、送れたことにしない",
+      w._send_reply(d, TEXT) is False and d.keys == [66] and d.sent == [], (d.keys, d.sent, logs[-3:]))
+
+d = SlowSheetRoom(sheet_after=None, focus="bar", enter="send")
+w, logs = logged_worker()
+check("（入力欄が選ばれていて、エンターで送れてルームのままなら、送れたことにする）",
+      w._send_reply(d, TEXT) is True and d.keys == [66] and d.sent == [TEXT], (d.keys, d.sent, logs[-3:]))
+
 print("■ 直接さわれないとき・入らないときは、前のやり方へ戻る")
 d = FakeRoomInput(field="", direct_broken=True)
 w = worker()

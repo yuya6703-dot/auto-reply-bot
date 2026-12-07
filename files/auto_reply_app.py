@@ -6739,20 +6739,75 @@ class AutoReplyWorker:
             self.log(f"❌ 返信ワードを入力できませんでした: {str(e).split(chr(10))[0][:120]}")
             return False
 
-    def _tap_send_button(self, d):
+    # 文字を入れてから「送る」（入力のシート）が出るまで待つ上限（秒）。2026-12-07
+    SEND_BUTTON_WAIT = 3.0
+
+    def _enter_to_send(self, d, reply_message):
+        """
+        「送る」が見つからないときの保険として、エンターキーで送る。送れたら True。
+        ⚠️ エンターキーは「今選ばれている部品」を押す。入力欄でない部品（自分のアイコンなど）が選ばれていると、そこを押して
+           別の画面を開く（2026-12-07 実機: エンターのあとにプロフィール CenterActivity が開き、文は送られていなかった）。
+           入力欄が選ばれているときだけ押し、押したあとルームの画面でなくなっていたら、送れたことにはしない
+        """
+        try:
+            xml = d.dump_hierarchy(compressed=True)
+        except Exception:
+            return False
+        if not room_input_focused(xml, self._target_display):
+            self.log("⚠️ 送信ボタンが見つからず、入力欄も選ばれていないので、エンターキーは押しませんでした（送っていません）。")
+            return False
+        self._keyevent(d, ANDROID_KEYCODE_ENTER)
+        time.sleep(0.6)
+        self._check_after_action(d, "エンターキー")
+        try:
+            after = d.dump_hierarchy(compressed=True)
+        except Exception:
+            return False
+        if not find_by_id(after, ROOM_INPUT_ID, self._target_display):
+            # 入れた文字が見えなくなっても、別の画面になっただけかもしれない（送れたとは言えない）
+            self.log("⚠️ エンターキーのあと、ルームの入力欄が見えなくなりました（送れていないかもしれません）。")
+            return False
+        if self._input_text_matches(d, reply_message):
+            return False
+        self.log("↩️ 送信ボタンが見つからないため、エンターキーで送信しました。")
+        return True
+
+    def _tap_send_button(self, d, expected=None, wait=0.0):
         """
         アプリ側の「送る」ボタンを探してタップする。
+        wait 秒まで、出るまで画面を読み直して待つ（入力のシートは、文字を入れてから少し遅れて開く。2026-12-07）。
+        expected を渡すと、押す前に入力欄にその文が入っているかを確かめ、無ければ（下の欄に入れた文がシートの欄に
+        引き継がれなかった。2026-10-24 の記録）今選ばれている欄に入れ直してから押す。入れ直しても入らなければ押さない
 
         ⚠️ 2つの引っかけがあるので注意すること。
         　1) uiautomator2の入力補助バーにも「Send」ボタンがあるので除外する
         　2) 入力欄の案内文が「メッセージを送信」なので、「送信」の部分一致だけで探すと
         　   送信ボタンのつもりで入力欄を押してしまう。まず完全一致で探す。
         """
-        try:
-            xml = d.dump_hierarchy(compressed=True)
-        except Exception as e:
-            self.log(f"⚠️ 送信ボタンを探せませんでした: {e}")
-            return False
+        deadline = time.monotonic() + wait
+        refilled = False
+        while True:
+            try:
+                xml = d.dump_hierarchy(compressed=True)
+            except Exception as e:
+                self.log(f"⚠️ 送信ボタンを探せませんでした: {e}")
+                return False
+            hit = self._find_send_button(xml)
+            if hit and expected is not None and not self._input_text_matches(d, expected):
+                if refilled:
+                    self.log("⚠️ 入力欄に文が入っていないので、送信ボタンは押しませんでした。")
+                    return False
+                refilled = True
+                self.log("✍️ 開いた入力欄に文が入っていなかったので、入れ直します。")
+                self._set_focused_text(d, expected)
+                continue
+            if hit or time.monotonic() >= deadline:
+                break
+            time.sleep(0.3)
+        return self._tap_found_send_button(d, xml, hit)
+
+    def _find_send_button(self, xml):
+        """画面の読み取りから「送る」ボタンを探す。(文言, 枠) か None"""
 
         exact_hit, partial_hit = None, None
         for node in self._same_display_nodes(xml):
@@ -6778,8 +6833,10 @@ class AutoReplyWorker:
                     and any(k in label for k in SEND_BUTTON_PARTIAL_LABELS)
                     and not any(ng in label for ng in SEND_BUTTON_EXCLUDE_WORDS)):
                 partial_hit = (label, bounds)
+        return exact_hit or partial_hit
 
-        hit = exact_hit or partial_hit
+    def _tap_found_send_button(self, d, xml, hit):
+        """見つけた「送る」を押す（見つからなければ、画面に何があったかを残して False）"""
         if not hit:
             # 見つからない理由を追えるよう、画面に何があったかを残す。
             # 「送信ボタンが無い」のか「別の名前だった」のかを切り分けるため。
@@ -6834,8 +6891,11 @@ class AutoReplyWorker:
         if not self._fill_reply_text(d, reply_message):
             return False
 
-        time.sleep(0.4)
-        is_sent = self._tap_send_button(d)
+        # ⚠️ GRAVITY は、文字を入れてから少し遅れて入力のシート（「送る」がある）を開く（ふだん約0.4秒。MuMu が重いと数秒）。
+        #    以前は0.4秒後に1回だけ探していて、間に合わないとエンターキーに頼り、文が入ったまま送られずに止まっていた
+        #    （2026-12-07 本人「キーワードの自動貼り付けが途中で止まる」。記録: 押してから文字が入るまで8秒かかった回など）。
+        #    出るまで待ち、シートの欄に文が無ければ入れ直してから押す
+        is_sent = self._tap_send_button(d, expected=reply_message, wait=self.SEND_BUTTON_WAIT)
 
         if not is_sent:
             # 送信ボタンが見当たらないレイアウト向けの保険。
@@ -6845,12 +6905,7 @@ class AutoReplyWorker:
             # 成否は「入力欄が空か」ではなく「入れた文字が消えたか」で判断する。
             # このアプリは空のとき案内文「メッセージを送信」が入力欄の文字として出るため、
             # 空判定にすると送信できていても失敗扱いになってしまう。
-            self._keyevent(d, ANDROID_KEYCODE_ENTER)
-            time.sleep(0.6)
-            self._check_after_action(d, "エンターキー")
-            if not self._input_text_matches(d, reply_message):
-                is_sent = True
-                self.log("↩️ 送信ボタンが見つからないため、エンターキーで送信しました。")
+            is_sent = self._enter_to_send(d, reply_message)
 
         if is_sent:
             self.log(f" ✉️ 「{reply_message}」を送信しました。")
