@@ -39,10 +39,9 @@ ap.add_argument("--allow-error-log", help="error_log.txt に出てよい行（�
 # ⚠️ リリースのたびに、その版で足した機能の名前（関数名・ボタンの文言など）に差し替える
 # ⚠️ 点つきの名前（mme.WaveOut など）は書かない。本体は marshal したコードで、属性の名前は1つずつ別に入る（点つきでは見つからない）
 ap.add_argument("--symbols", default=",".join([
-    "_room_gate", "_room_input_allowed", "_return_to_room_if_away", "plan_room_return", "parse_display_history",
-    "scroll_start_x", "on_scroll_swipe_selected", "load_scroll_settings", "_wait_scroll_settled",
-    "emulator_scroll_interval", "emulator_scroll_swipe_seconds", "とても速い", "自動スクロールと入力を再開します",
-]), help="exe の本体に入っているはずの名前（カンマ区切り）。既定は v1.12.3 で足したもの")
+    "SEND_BUTTON_WAIT", "_enter_to_send", "_find_send_button", "_tap_found_send_button",
+    "開いた入力欄に文が入っていなかったので、入れ直します", "エンターキーは押しませんでした",
+]), help="exe の本体に入っているはずの名前（カンマ区切り）。既定は v1.12.4 で足したもの")
 # ⚠️ リリースのたびに、その版で変えた AI の設定の既定値（agent.config の AgentConfig）に差し替える
 ap.add_argument("--agent-default", action="append", default=None,
                 help="exe の中の AgentConfig の既定値（名前=値。何度でも）。既定は v1.12.0 で足したものと v1.11.1 で変えたもの")
