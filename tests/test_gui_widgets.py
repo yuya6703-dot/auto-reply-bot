@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-キーワード設定タブが本物のコードのまま組み立つかを確かめる。
+キーワードタブと手入力送信タブが本物のコードのまま組み立つかを確かめる。
+（2026-12-10 手入力送信はキーワード設定タブから別のタブへ。キーワード自動返信のスイッチはメインタブへ移し、
+ 手入力送信タブにも同じスイッチを置いた。メインタブのスイッチは test_gui_daily_task.py で見る）
 
 ⚠️ ウィジェットを書き写して組み立ててはいけない。それでは本体を変えても
    テストが通り続ける。App の実装をそのまま借りて呼ぶこと。
@@ -34,8 +36,15 @@ class Harness(ctk.CTk):
 
     # ここが本体。書き写さず、Appの実装をそのまま使う
     build_keywords_tab = A.App.build_keywords_tab
+    build_manual_tab = A.App.build_manual_tab
+    _build_auto_reply_switch = A.App._build_auto_reply_switch
     _refresh_auto_reply_hint = A.App._refresh_auto_reply_hint
     on_auto_reply_toggle = A.App.on_auto_reply_toggle
+    _fit_textbox_height = A.App._fit_textbox_height
+    _fit_manual_box = A.App._fit_manual_box
+    _fit_reply_box = A.App._fit_reply_box
+    _get_reply_text = A.App._get_reply_text
+    _set_reply_text = A.App._set_reply_text
     _set_manual_send_enabled = A.App._set_manual_send_enabled
 
     MANUAL_OVER_COLOR = A.App.MANUAL_OVER_COLOR
@@ -59,8 +68,11 @@ class Harness(ctk.CTk):
         self.db = db
         self.worker = worker
         self.logs = []
+        # キーワードタブは組み立てるだけで並べない（本物でも、手入力送信タブを見ているあいだは隠れている）。
+        # ⚠️ 両方を縦に並べると、手入力送信の欄が窓の外へ押し出されて Ctrl+Enter が届かない
         self.tab_keywords = ctk.CTkFrame(self)
-        self.tab_keywords.pack(fill="both", expand=True)
+        self.tab_manual = ctk.CTkFrame(self)
+        self.tab_manual.pack(fill="both", expand=True)
 
     def append_log(self, m):
         self.logs.append(m)
@@ -87,14 +99,20 @@ worker.thread = type("T", (), {"is_alive": staticmethod(lambda: True)})()
 
 app = Harness(db, worker)
 app.build_keywords_tab()
+app.build_manual_tab()
 app.update()
 
-kids = descendants(app.tab_keywords)
+kids = descendants(app.tab_manual)
 labels = [w.cget("text") for w in kids if isinstance(w, ctk.CTkLabel)]
+keyword_kids = descendants(app.tab_keywords)
 
-print("\n[1] キーワード設定タブの構成")
-check("キーワード自動返信のスイッチがある", isinstance(app.auto_reply_switch, ctk.CTkSwitch))
-check("スイッチはキーワードタブの中にある", app.auto_reply_switch in kids)
+print("\n[1] 手入力送信タブの構成")
+check("キーワード自動返信のスイッチがある", isinstance(app.manual_auto_reply_switch, ctk.CTkSwitch))
+check("スイッチは手入力送信タブの中にある（手で送るあいだ自動返信を止めやすいように）",
+      app.manual_auto_reply_switch in kids)
+check("キーワードタブにはスイッチも手入力送信も無い（2026-12-10 本人の指定で分けた）",
+      not any(isinstance(w, ctk.CTkSwitch) for w in keyword_kids)
+      and not any(isinstance(w, ctk.CTkLabel) and w.cget("text") == "手入力送信" for w in keyword_kids))
 check("見出しは「手入力送信」", "手入力送信" in labels, labels)
 check("まとめて送信ボタンがある",
       app.manual_send_all_btn.cget("text") == "📨 まとめて送信",
@@ -107,7 +125,7 @@ check("既定で3つ", len(app.manual_boxes) == 3, len(app.manual_boxes))
 check("送られる順に番号が振られる",
       [e["index"].cget("text") for e in app.manual_boxes] == ["1", "2", "3"],
       [e["index"].cget("text") for e in app.manual_boxes])
-check("全てキーワードタブの中にある", all(e["box"] in kids for e in app.manual_boxes))
+check("全て手入力送信タブの中にある", all(e["box"] in kids for e in app.manual_boxes))
 
 # ⚠️ テキスト欄はexpandするので、右側の部品を後からpackすると押し出されて
 #    幅がほぼ0になる。「部品は存在するのに書けない」状態は構造の検証では
@@ -207,14 +225,9 @@ app.manual_limit_entry.delete(0, "end")
 app.manual_limit_entry.insert(0, "250")
 app.save_manual_char_limit()
 
-print("\n[9] スイッチの説明文と保存")
-app.auto_reply_var.set(True);  app._refresh_auto_reply_hint()
-on_text = app.auto_reply_hint.cget("text")
-app.auto_reply_var.set(False); app._refresh_auto_reply_hint()
-off_text = app.auto_reply_hint.cget("text")
-check("ONとOFFで文言が変わる", on_text != off_text, (on_text, off_text))
-check("OFFのとき☑が保たれると伝える", "保たれ" in off_text, off_text)
-
+print("\n[9] スイッチの保存（説明文はメインタブにあるので test_gui_daily_task.py で見る）")
+check("手入力送信タブのスイッチは、メインタブと同じ変数につながる",
+      str(app.manual_auto_reply_switch.cget("variable")) == str(app.auto_reply_var))
 app.auto_reply_var.set(False); app.on_auto_reply_toggle()
 check("OFFにすると有効キーワードが空になる", db.get_active_keywords() == {})
 app.auto_reply_var.set(True); app.on_auto_reply_toggle()
@@ -227,6 +240,62 @@ check("停止中は案内が出る", "監視を開始" in app.manual_send_hint.c
 app._set_manual_send_enabled(True)
 check("監視中は押せる", app.manual_send_all_btn.cget("state") == "normal")
 check("監視中は案内を消す", app.manual_send_hint.cget("text") == "")
+
+print("\n[11] 欄の高さは中身の行数に合わせる（2026-12-10 本人「入力欄の1行分しか見えてない…1〜7と表示されている場合」）")
+
+
+def shows_all(box):
+    first, last = box._textbox.yview()
+    return first <= 0.0 and last >= 1.0
+
+
+def fit(entry):
+    app.update()
+    app._fit_manual_box(entry["box"])
+    app.update()
+
+
+box_entry = app.manual_boxes[0]
+fill(box_entry, "\n".join(str(i) for i in range(1, 8)))
+fit(box_entry)
+check("7行入れたら7行とも見える（欄の中でスクロールしなくてよい）", shows_all(box_entry["box"]),
+      box_entry["box"]._textbox.yview())
+tall = box_entry["box"].winfo_height()
+fill(box_entry, "")
+fit(box_entry)
+check("空にしたら元の低さに戻る", box_entry["box"].winfo_height() < tall / 2, (box_entry["box"].winfo_height(), tall))
+fill(box_entry, "\n".join(str(i) for i in range(1, 41)))
+fit(box_entry)
+check("とても長いときは、上限の行数で止めて欄の中でスクロールする",
+      not shows_all(box_entry["box"]) and box_entry["box"].winfo_height() < app.winfo_height(),
+      (box_entry["box"]._textbox.yview(), box_entry["box"].winfo_height()))
+fill(box_entry, "")
+fit(box_entry)
+
+print("\n[12] タブの見出しは押しやすい幅にする（2026-12-10 本人「AIの表記の狭さだとクリックしづらい」）")
+import inspect
+names = ["メイン", "キーワード", "手入力送信", "タイマー", "読み上げ", "AI", "設定"]
+top = ctk.CTkToplevel(app)
+top.geometry("650x200")
+tabview = ctk.CTkTabview(top)
+tabview.pack(fill="both", expand=True, padx=10, pady=10)
+for n in names:
+    tabview.add(n)
+top.update()
+buttons = tabview._segmented_button._buttons_dict
+natural = {n: buttons[n].winfo_width() for n in names}
+A.widen_tab_buttons(tabview)
+top.update()
+widened = {n: buttons[n].winfo_width() for n in names}
+scale = buttons["AI"].winfo_width() / max(1, float(buttons["AI"].cget("width")))
+check("「AI」は最低の幅まで広がる（前は文字の幅ぴったりで、ほかの3分の1ほどだった）",
+      widened["AI"] >= A.TAB_BUTTON_MIN_WIDTH * scale - 1 and widened["AI"] > natural["AI"] * 2, (natural, widened))
+check("文字の方が長い見出しは切れない（広がる前より狭くならない）",
+      all(widened[n] >= natural[n] for n in names), (natural, widened))
+check("どの見出しも、いちばん短いものの1.5倍以内に揃う", max(widened.values()) <= min(widened.values()) * 1.5, widened)
+check("本物の画面でも、タブを作り終えたところで広げている",
+      "widen_tab_buttons(self.tabview)" in inspect.getsource(A.App.build_ui))
+top.destroy()
 
 app.destroy()
 print("\n" + "=" * 50)

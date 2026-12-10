@@ -62,6 +62,9 @@ class Harness(ctk.CTk):
     """UIの組み立てだけを見るための器。検証したいメソッドは本物を借りる"""
 
     build_main_tab = A.App.build_main_tab
+    _build_auto_reply_switch = A.App._build_auto_reply_switch
+    _refresh_auto_reply_hint = A.App._refresh_auto_reply_hint
+    on_auto_reply_toggle = A.App.on_auto_reply_toggle
     save_emulator_scroll_settings = A.App.save_emulator_scroll_settings
     on_scroll_swipe_selected = A.App.on_scroll_swipe_selected
     build_daily_task_section = A.App.build_daily_task_section
@@ -140,6 +143,34 @@ print("■ メインタブのボタン")
 check("「タスクをこなす」", h.daily_task_btn.cget("text") == "📋 タスクをこなす")
 check("「ルーレットを回す」は別のボタン", h.roulette_btn.cget("text") == "🎡 ルーレットを回す（無料の1回）")
 check("中止は最初は押せない", state(h.gravity_job_stop_btn) == "disabled")
+
+print("■ キーワード自動返信のスイッチはメインタブにある（2026-12-10 本人「オンオフをメインでできるように」）")
+
+
+def descendants(widget):
+    out = []
+    for child in widget.winfo_children():
+        out.append(child)
+        out.extend(descendants(child))
+    return out
+
+
+check("スイッチがメインタブの中にある", isinstance(h.auto_reply_switch, ctk.CTkSwitch)
+      and h.auto_reply_switch in descendants(h.tab_main))
+check("スイッチの文字は「キーワード自動返信」", h.auto_reply_switch.cget("text") == "キーワード自動返信")
+check("保存されている状態（既定はON）で始まる", h.auto_reply_var.get() is True)
+on_text = h.auto_reply_hint.cget("text")
+h.auto_reply_var.set(False)
+h.on_auto_reply_toggle()
+off_text = h.auto_reply_hint.cget("text")
+check("ONとOFFで説明が変わる", on_text != off_text and "キーワードタブ" in on_text, (on_text, off_text))
+check("OFFのとき、キーワードタブの☑は保たれると伝える", "保たれ" in off_text, off_text)
+check("OFFを保存し、有効なキーワードを空にする（監視は止めない）",
+      db.get_setting(A.KEYWORD_AUTO_REPLY_SETTING) == "0" and db.get_active_keywords() == {})
+check("OFFにしたことをログに出す", any("OFF にしました" in m for m in h.logs), h.logs[-1:])
+h.auto_reply_var.set(True)
+h.on_auto_reply_toggle()
+check("ONに戻すと有効なキーワードが戻る", db.get_setting(A.KEYWORD_AUTO_REPLY_SETTING) == "1" and db.get_active_keywords() != {})
 
 print("■ 監視中はタスクを始めない（同じ画面を操作して混ざるため）")
 h.worker.is_running = True

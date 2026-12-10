@@ -1,5 +1,6 @@
 import customtkinter as ctk
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import messagebox, filedialog
 import sqlite3
 import threading
@@ -1644,6 +1645,50 @@ KEYWORD_TARGET_LABELS = {
 }
 # 一覧に添える短い印（今まで通りのペアには付けない）
 KEYWORD_TARGET_TAGS = {KEYWORD_TARGET_MESSAGE: "〔発言〕", KEYWORD_TARGET_NOTICE: "〔お知らせ〕"}
+# キーワードタブのペアの一覧の高さ（行）。ペアの数に合わせ、この範囲に収める。超えた分は一覧の中でスクロールする。
+# ⚠️ 高さを決めないと Tk の既定の10行になり、ペアが1件でも9行分が空いて、検知ワードの欄の上に大きな隙間ができていた
+#    （一覧の背景がタブの地と同じ色だったので、空いた行が隙間に見えた。下の手入力送信の欄も窓の外へ押し出されていた。
+#    2026-12-10 本人「検知ワードの入力欄の上の隙間が気になる」。本人のセットは9つともペア1件）
+KEYWORD_LIST_MIN_ROWS = 3
+KEYWORD_LIST_MAX_ROWS = 8
+# 一覧の背景。手入力送信の欄（CTkTextbox）と同じ色にして、タブの地（#2b2b2b）と見分けられるようにする
+KEYWORD_LIST_BG = "#1d1e1e"
+# 返信ワードの欄・手入力送信の欄の高さ（行）。中身の行数（折り返しを含む）に合わせ、この範囲に収める。超えた分は欄の中でスクロールする。
+# ⚠️ 返信ワードの欄は前は1行の欄で、8〜11行ある返信ワードも1行目しか見えなかった
+#    （2026-12-10 本人「入力欄の1行分しか見えてない…1〜7と表示されている場合、ちゃんとそれらも表示されるように」）
+KEYWORD_REPLY_MIN_LINES = 2
+KEYWORD_REPLY_MAX_LINES = 15
+MANUAL_BOX_MIN_LINES = 2
+MANUAL_BOX_MAX_LINES = 12
+
+# タブの見出しボタンの最低の幅（拡大率をかける前の値）。文字の方が長い見出しは、文字に合わせて広がったまま（切れない）。
+# ⚠️ customtkinter は見出しを文字の幅ぴったりのボタンにするので、2文字の「AI」は 32px（125%）しかなく押しづらかった
+#    （2026-12-10 本人「AIの表記の狭さだとクリックしづらい」）。72 なら本人の窓（幅812px）に7つ並べて 638px で収まる
+TAB_BUTTON_MIN_WIDTH = 72
+
+
+def widen_tab_buttons(tabview, min_width=TAB_BUTTON_MIN_WIDTH):
+    """
+    CTkTabview の見出しボタンに最低の幅を持たせる（押せる広さを揃える）。タブを全部足したあとに呼ぶこと
+    （customtkinter はタブを足すたびに見出しを並べ直す）。
+    ⚠️ 見出しのボタンは customtkinter の内側（_segmented_button._buttons_dict）にしか無い。版が変わって無くなっていたら何もしない
+    """
+    buttons = getattr(getattr(tabview, "_segmented_button", None), "_buttons_dict", None) or {}
+    for button in buttons.values():
+        button.configure(width=min_width)
+
+
+def text_count(text, *options):
+    """
+    tk.Text の count を、先頭から最後まで数えて int で返す（例: text_count(t, "update", "ypixels") は中身の高さの画素）。
+    ⚠️ tkinter の count は、0 のとき None・数え方が1つのとき (n,) のタプル・"update" を付けると n を返す（Python の版でも違う）
+    """
+    res = text.count("1.0", "end", *options)
+    if res is None:
+        return 0
+    if isinstance(res, (tuple, list)):
+        return int(res[0]) if res else 0
+    return int(res)
 # 返信ワードに書くと、相手の名前に置き換わる
 KEYWORD_NAME_PLACEHOLDER = "{名前}"
 # 「誰が」が人の名前のお知らせ（ルーム名の変更は、新しいルーム名なので名前にしない）
@@ -2019,12 +2064,15 @@ class DatabaseManager:
                     )
                 ''')
                 # キーワードセット（グループ）テーブル。セットごとに有効/無効を切り替えられる
+                # enabled_at: 有効にした順番（大きいほど後）。同じ検知ワードが複数の有効なセットにあるときは、後から有効にした
+                # セットのペアを使う（_migrate_keyword_set_enabled_at_column・KEYWORD_SET_PRIORITY_ORDER）
                 cursor.execute('''
                     CREATE TABLE IF NOT EXISTS keyword_sets (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         name TEXT UNIQUE,
                         enabled INTEGER DEFAULT 1,
-                        sort_order INTEGER DEFAULT 0
+                        sort_order INTEGER DEFAULT 0,
+                        enabled_at INTEGER DEFAULT 0
                     )
                 ''')
                 # キーワード（検知ワード⇔返信ワード）テーブル。set_idでキーワードセットに属する
@@ -2063,6 +2111,7 @@ class DatabaseManager:
                 self._migrate_legacy_keywords_table(conn, cursor)
                 self._migrate_keyword_enabled_column(conn, cursor)
                 self._migrate_keyword_target_column(conn, cursor)
+                self._migrate_keyword_set_enabled_at_column(conn, cursor)
                 self._cleanup_legacy_backup_table(conn, cursor)
 
                 # デフォルトセットが1つも無ければ作成する（初回起動時、またはマイグレーション後）
@@ -2168,6 +2217,23 @@ class DatabaseManager:
         except sqlite3.Error as e:
             safe_print(f"target列の追加中にエラー: {e}")
 
+    def _migrate_keyword_set_enabled_at_column(self, conn, cursor):
+        """
+        セットの「有効にした順番」(enabled_at列)を後から追加したバージョンへの移行（2026-12-10）。
+        既存のセットは全て 0（順番が同じなら一覧の並び順で決める。今までとほぼ同じ動き）。
+        """
+        try:
+            cursor.execute("PRAGMA table_info(keyword_sets)")
+            columns = [row[1] for row in cursor.fetchall()]
+            if "enabled_at" in columns:
+                return
+            cursor.execute("ALTER TABLE keyword_sets ADD COLUMN enabled_at INTEGER DEFAULT 0")
+            cursor.execute("UPDATE keyword_sets SET enabled_at = 0 WHERE enabled_at IS NULL")
+            conn.commit()
+            safe_print("keyword_setsテーブルにenabled_at列を追加しました（既存のセットは全て0）。")
+        except sqlite3.Error as e:
+            safe_print(f"enabled_at列の追加中にエラー: {e}")
+
     def _cleanup_legacy_backup_table(self, conn, cursor):
         """
         旧テーブルの移行時に作られる退避テーブル(keywords_legacy_backup)を削除する。
@@ -2233,11 +2299,12 @@ class DatabaseManager:
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
-                cursor.execute('SELECT COALESCE(MAX(sort_order), -1) + 1 FROM keyword_sets')
-                next_order = cursor.fetchone()[0]
+                cursor.execute('SELECT COALESCE(MAX(sort_order), -1) + 1, COALESCE(MAX(enabled_at), 0) + 1 FROM keyword_sets')
+                next_order, next_enabled_at = cursor.fetchone()
+                # 作ったセットは有効で始まるので、いちばん後に有効にしたセットとして扱う
                 cursor.execute(
-                    'INSERT INTO keyword_sets (name, enabled, sort_order) VALUES (?, 1, ?)',
-                    (name, next_order)
+                    'INSERT INTO keyword_sets (name, enabled, sort_order, enabled_at) VALUES (?, 1, ?, ?)',
+                    (name, next_order, next_enabled_at)
                 )
                 conn.commit()
                 return True, "", cursor.lastrowid
@@ -2274,23 +2341,56 @@ class DatabaseManager:
             return False, str(e)
 
     def set_keyword_set_enabled(self, set_id, enabled):
+        """
+        セットの有効/無効を切り替える。有効にしたときは「いちばん後に有効にしたセット」にする（enabled_at）。
+        同じ検知ワードが複数の有効なセットにあるときは、後から有効にしたセットのペアを使う
+        （2026-12-10 本人「後から有効にした方を優先で有効にするようにしてほしい」）。
+        """
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
-                cursor.execute(
-                    'UPDATE keyword_sets SET enabled = ? WHERE id = ?',
-                    (1 if enabled else 0, set_id)
-                )
+                if enabled:
+                    cursor.execute(
+                        'UPDATE keyword_sets SET enabled = 1, '
+                        'enabled_at = (SELECT COALESCE(MAX(enabled_at), 0) + 1 FROM keyword_sets) WHERE id = ?',
+                        (set_id,)
+                    )
+                else:
+                    cursor.execute('UPDATE keyword_sets SET enabled = 0 WHERE id = ?', (set_id,))
                 conn.commit()
             return True, ""
         except sqlite3.Error as e:
             return False, str(e)
 
+    def get_keyword_overrides(self, set_id):
+        """
+        有効なセット set_id のペアと同じ検知ワードを持つ、ほかの有効なセットのペアのうち、set_id の方が使われるものを
+        [(ほかのセットの名前, 検知ワード), ...] で返す（set_id を有効にしたときに、何を上書きしたかを知らせるため）。
+        ペアが無効(☐)のものは数えない。
+        """
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute('''
+                    SELECT o.name, ko.trigger_word
+                    FROM keywords k
+                    JOIN keyword_sets s ON k.set_id = s.id
+                    JOIN keywords ko ON ko.trigger_word = k.trigger_word AND ko.set_id != k.set_id
+                    JOIN keyword_sets o ON ko.set_id = o.id
+                    WHERE k.set_id = ? AND s.enabled = 1 AND COALESCE(k.enabled, 1) = 1
+                      AND o.enabled = 1 AND COALESCE(ko.enabled, 1) = 1
+                      AND (o.enabled_at, o.sort_order, o.id) < (s.enabled_at, s.sort_order, s.id)
+                    ORDER BY o.sort_order, o.id, ko.trigger_word
+                ''', (set_id,))
+                return cursor.fetchall()
+        except sqlite3.Error:
+            return []
+
     # --- キーワード ---
     def get_keywords_in_set(self, set_id):
         """
         指定セット内のペアを [{'trigger':, 'reply':, 'enabled':, 'target':}, ...] で返す
-        （キーワード設定タブの一覧表示用）
+        （キーワードタブの一覧表示用）
         """
         try:
             with self.get_connection() as conn:
@@ -2322,6 +2422,7 @@ class DatabaseManager:
                     FROM keywords k
                     JOIN keyword_sets s ON k.set_id = s.id
                     WHERE s.enabled = 1 AND COALESCE(k.enabled, 1) = 1
+                    ORDER BY s.enabled_at, s.sort_order, s.id
                 ''', (KEYWORD_TARGET_ANY,))
                 return dict(cursor.fetchall())
         except sqlite3.Error:
@@ -2332,7 +2433,9 @@ class DatabaseManager:
         有効になっているセットに属し、かつペア自体も有効なキーワードだけを
         1つの {検知ワード: 返信ワード} にまとめて返す。
         監視ループはセットの概念を意識せず、この結果だけを見れば良い。
-        複数の有効セットで同じ検知ワードが重複している場合は、後勝ちで上書きされる。
+        複数の有効セットで同じ検知ワードが重複している場合は、後から有効にしたセットのペアを使う
+        （enabled_at の小さい順に並べて、後のもので上書きする。get_active_keyword_targets も同じ順にすること。
+        ⚠️ 以前は順番を決めておらず、どのセットが勝つかは表の並び次第だった。2026-12-10 本人「後から有効にした方を優先」）。
 
         「キーワード自動返信」がOFFのときは、有効なセットがあっても空で返す。
         監視ループは元から「有効キーワードが0件なら何も送らない」作りなので、
@@ -2349,6 +2452,7 @@ class DatabaseManager:
                     FROM keywords k
                     JOIN keyword_sets s ON k.set_id = s.id
                     WHERE s.enabled = 1 AND COALESCE(k.enabled, 1) = 1
+                    ORDER BY s.enabled_at, s.sort_order, s.id
                 ''')
                 return dict(cursor.fetchall())
         except sqlite3.Error:
@@ -5739,7 +5843,7 @@ class AutoReplyWorker:
         keywords = self.db.get_active_keywords() if self.db else {}
         if not keywords:
             self.log("⚠️ 有効な検知ワードが1つもありません。このままでは何も反応しません。")
-            self.log("💡 キーワード設定タブで、使いたいペアをダブルクリックして☑にしてください。")
+            self.log("💡 キーワードタブで、使いたいペアをダブルクリックして☑にしてください。")
             return
 
         targets = self.db.get_active_keyword_targets() if self.db else {}
@@ -5918,7 +6022,7 @@ class AutoReplyWorker:
             self.log(f"💡 画面には似た文字があります:「{best_text[:40]}」")
             if best_common != keyword:
                 self.log(f"💡 検知ワードを「{best_common}」に変えると一致します"
-                         "（キーワード設定タブで書き換えて「➕ 追加 / 更新」）。")
+                         "（キーワードタブで書き換えて「➕ 追加 / 更新」）。")
 
     def _get_auto_ok_keywords(self):
         """自動で閉じてよいダイアログの目印を返す"""
@@ -8823,14 +8927,18 @@ class App(ctk.CTk):
         self.tabview.pack(fill="both", expand=True, padx=10, pady=10)
 
         self.tab_main = self.tabview.add("メイン")
-        self.tab_keywords = self.tabview.add("キーワード設定")
+        # 2026-12-10 本人「キーワード設定の表記をキーワードに」「手入力送信を別枠でキーワード設定とタイマーの間に」
+        self.tab_keywords = self.tabview.add("キーワード")
+        self.tab_manual = self.tabview.add("手入力送信")
         self.tab_timer = self.tabview.add("タイマー")
         self.tab_speech = self.tabview.add("読み上げ")
         self.tab_agent = self.tabview.add("AI")
         self.tab_settings = self.tabview.add("設定")
+        widen_tab_buttons(self.tabview)
 
         self.build_main_tab()
         self.build_keywords_tab()
+        self.build_manual_tab()
         self.build_timer_tab()
         self.build_speech_tab()
         self.build_agent_tab()      # ⚠️ 読み上げタブの後（伝言板 _ui_queue は読み上げタブで作る）
@@ -8917,6 +9025,10 @@ class App(ctk.CTk):
             command=self.stop_gravity_job, state="disabled"
         )
         self.gravity_job_stop_btn.pack(side="left", padx=5, expand=True, fill="x")
+
+        # キーワード自動返信のON/OFF（2026-12-10 本人「キーワード自動返信のオンオフをメインでできるように」。前はキーワード設定タブにあった）
+        self.auto_reply_switch, self.auto_reply_hint = self._build_auto_reply_switch(self.tab_main)
+        self._refresh_auto_reply_hint()
 
         # スクロール系オプション（ログ表示欄／エミュレータ本体、それぞれ独立）
         scroll_opts_frame = ctk.CTkFrame(self.tab_main, fg_color="transparent")
@@ -9008,32 +9120,36 @@ class App(ctk.CTk):
         for seq in ("<Control-a>", "<Control-A>"):
             self.log_textbox.bind(seq, lambda e: (self.select_all_log(), "break")[1])
 
-    # --- キーワード設定タブ ---
-    def build_keywords_tab(self):
-        # --- キーワード自動返信のON/OFF（このタブ全体の効き方を決める） ---
-        # ⚠️ OFFにしてもセット/ペアごとの☑は書き換えない。OFFの間だけ
-        # 「有効キーワードが0件」として扱うので、ONに戻せば以前の組み合わせが
-        # そのまま復活する。フラグを直接消すと、戻すときに元の状態が分からなくなる。
-        master_frame = ctk.CTkFrame(self.tab_keywords)
-        master_frame.pack(fill="x", padx=10, pady=(10, 0))
-
-        self.auto_reply_var = ctk.BooleanVar(
-            value=self.db.get_setting(KEYWORD_AUTO_REPLY_SETTING, "1") == "1"
-        )
-        self.auto_reply_switch = ctk.CTkSwitch(
-            master_frame, text="キーワード自動返信", variable=self.auto_reply_var,
+    # --- キーワード自動返信のスイッチ（メインタブ・手入力送信タブ） ---
+    def _build_auto_reply_switch(self, parent):
+        """
+        キーワード自動返信のON/OFFのスイッチを parent の上に1行で置き、(スイッチ, 横に添える説明のラベル) を返す。
+        メインタブと手入力送信タブの2か所に置き、どちらも同じ変数(auto_reply_var)につなぐ（どちらで切り替えても両方に出る）。
+        2026-12-10 本人「キーワード自動返信のオンオフをメインでできるように」。前はキーワード設定タブにあった。
+        ⚠️ OFFにしてもセット/ペアごとの☑は書き換えない。OFFの間だけ
+        「有効キーワードが0件」として扱うので、ONに戻せば以前の組み合わせが
+        そのまま復活する。フラグを直接消すと、戻すときに元の状態が分からなくなる。
+        """
+        if getattr(self, "auto_reply_var", None) is None:
+            self.auto_reply_var = ctk.BooleanVar(
+                value=self.db.get_setting(KEYWORD_AUTO_REPLY_SETTING, "1") == "1"
+            )
+        frame = ctk.CTkFrame(parent, fg_color="transparent")
+        frame.pack(fill="x", padx=10, pady=(0, 5))
+        switch = ctk.CTkSwitch(
+            frame, text="キーワード自動返信", variable=self.auto_reply_var,
             command=self.on_auto_reply_toggle
         )
-        self.auto_reply_switch.pack(side="left", padx=10, pady=8)
+        switch.pack(side="left", padx=(5, 10))
+        hint = ctk.CTkLabel(frame, text="", text_color="gray")
+        hint.pack(side="left")
+        return switch, hint
 
-        # スイッチが下の一覧にどう効くかは見ただけでは分からないため、言葉で添える
-        self.auto_reply_hint = ctk.CTkLabel(master_frame, text="", text_color="gray")
-        self.auto_reply_hint.pack(side="left", padx=(0, 10))
-        self._refresh_auto_reply_hint()
-
+    # --- キーワードタブ ---
+    def build_keywords_tab(self):
         # --- セット選択・管理エリア ---
         set_frame = ctk.CTkFrame(self.tab_keywords, fg_color="transparent")
-        set_frame.pack(fill="x", padx=10, pady=(5, 5))
+        set_frame.pack(fill="x", padx=10, pady=(10, 5))
 
         ctk.CTkLabel(set_frame, text="セット:").pack(side="left", padx=(0, 5))
 
@@ -9059,26 +9175,32 @@ class App(ctk.CTk):
         ctk.CTkButton(set_frame, text="🗑️セット削除", width=100, fg_color="red", hover_color="darkred",
                       command=self.delete_current_keyword_set).pack(side="left", padx=3)
 
+        # ⚠️ 1行を短くしておく（本人の窓の幅 809px では、長い1行は両端が切れて読めなかった）
         ctk.CTkLabel(
             self.tab_keywords,
-            text="選択中のセット内で、検知ワードと返信ワードのペアを一覧から選択するか、新しく入力して追加してください。\n"
-                 "ペアをダブルクリック（または下の「有効/無効 切替」ボタン）で、ペアごとに動作のオン(☑)／オフ(☐)を切り替えられます。",
-        ).pack(pady=(5, 5))
+            text="選んだセットのペアを一覧から選んで直すか、新しく入力して追加します。\n"
+                 "ダブルクリック（または「🔀 有効/無効 切替」）で、ペアごとにオン(☑)／オフ(☐)。\n"
+                 "同じ検知ワードが複数の有効なセットにあるときは、後から有効にしたセットを使います。",
+            justify="left"
+        ).pack(padx=15, pady=(5, 5), anchor="w")
 
-        list_frame = ctk.CTkFrame(self.tab_keywords)
-        list_frame.pack(padx=10, pady=5, fill="both", expand=True)
+        # ⚠️ 一覧は伸ばさない（高さはペアの数に合わせる。KEYWORD_LIST_MIN_ROWS）
+        list_frame = ctk.CTkFrame(self.tab_keywords, fg_color="transparent")
+        list_frame.pack(padx=10, pady=5, fill="x")
 
         # CTkにはリストボックスが無いため、標準tkinter Listboxを埋め込む。
         # exportselection=False: 既定のままだと、下の検知ワード欄・返信ワード欄で文字を選択した
         # 瞬間にこの一覧の選択が外れてしまう（Tkは選択をアプリ内で1つしか保持しないため）。
         # ペアを選んでから返信ワードをコピーし、そのあと「削除」を押すと
         # 「未選択です」と言われる、という分かりにくい挙動になっていた。
-        self.keyword_listbox = tk.Listbox(list_frame, font=("", 11), bg="#2b2b2b", fg="#dce4ee",
-                                           selectbackground="#1f6aa5", highlightthickness=0, bd=0,
-                                           exportselection=False)
-        y_scroll = tk.Scrollbar(list_frame, command=self.keyword_listbox.yview)
-        self.keyword_listbox.config(yscrollcommand=y_scroll.set)
-        y_scroll.pack(side="right", fill="y")
+        # bd=6・relief="flat": 背景と同じ色の縁を内側の余白として使う（Listbox には余白の指定が無い）
+        self.keyword_listbox = tk.Listbox(list_frame, font=("", 11), bg=KEYWORD_LIST_BG, fg="#dce4ee",
+                                           selectbackground="#1f6aa5", highlightthickness=0, bd=6, relief="flat",
+                                           exportselection=False, height=KEYWORD_LIST_MIN_ROWS)
+        # スクロールバーは、ペアが KEYWORD_LIST_MAX_ROWS を超えて一覧に収まらないときだけ出す（refresh_keyword_listbox）
+        # height を小さくしておく: 既定(200)のままだと、出したときに一覧がその高さまで引き伸ばされ、行数の上限が効かない
+        self.keyword_list_scroll = ctk.CTkScrollbar(list_frame, command=self.keyword_listbox.yview, height=20)
+        self.keyword_listbox.config(yscrollcommand=self.keyword_list_scroll.set)
         self.keyword_listbox.pack(side="left", fill="both", expand=True, padx=(5, 0), pady=5)
         self.keyword_listbox.bind("<<ListboxSelect>>", self.on_keyword_select)
         self.keyword_listbox.bind("<Double-Button-1>", self.toggle_selected_keyword_enabled)
@@ -9099,14 +9221,24 @@ class App(ctk.CTk):
         )
         self.keyword_target_menu.grid(row=1, column=1, padx=5, pady=5, sticky="w")
 
-        ctk.CTkLabel(edit_frame, text="返信ワード:").grid(row=2, column=0, sticky="e", padx=5, pady=5)
-        self.reply_entry = ctk.CTkEntry(edit_frame, width=420)
-        self.reply_entry.grid(row=2, column=1, padx=5, pady=5, sticky="w")
+        # 返信ワードは複数行。中身の行数に合わせて欄の高さを変える（KEYWORD_REPLY_MIN_LINES〜MAX_LINES）。
+        # ⚠️ 前は1行の欄(CTkEntry)で、8〜11行ある返信ワードも1行目しか見えなかった
+        #    （2026-12-10 本人「入力欄の1行分しか見えてない…1〜7と表示されている場合、ちゃんとそれらも表示されるように」）
+        ctk.CTkLabel(edit_frame, text="返信ワード:").grid(row=2, column=0, sticky="ne", padx=5, pady=(9, 5))
+        entry_theme = ctk.ThemeManager.theme["CTkEntry"]
+        self.reply_box = ctk.CTkTextbox(
+            edit_frame, width=420, height=40, wrap="char", border_width=2,
+            fg_color=entry_theme["fg_color"], border_color=entry_theme["border_color"]
+        )
+        self.reply_box.grid(row=2, column=1, padx=5, pady=5, sticky="w")
+        for seq in ("<KeyRelease>", "<<Paste>>", "<<Cut>>", "<Configure>"):
+            self.reply_box.bind(seq, lambda e: self.after_idle(self._fit_reply_box))
 
         ctk.CTkLabel(
             edit_frame,
-            text=f"返信ワードに {KEYWORD_NAME_PLACEHOLDER} と書くと、相手の名前に置き換えます（読めないときは空になります）。\n"
-                 "「人の発言の本文だけ」「お知らせの行だけ」と［…したとき］は、GRAVITYの音声ルームのチャット欄を\n"
+            text="Enter で改行できます。\n"
+                 f"{KEYWORD_NAME_PLACEHOLDER} と書くと、相手の名前に置き換えます（読めないときは空になります）。\n"
+                 "「人の発言の本文だけ」「お知らせの行だけ」と［…したとき］は、チャット欄を\n"
                  "行ごとに読んで判断します（人の名前・席番号・広告などには反応しません）。",
             justify="left", text_color="gray"
         ).grid(row=3, column=1, padx=5, pady=(0, 5), sticky="w")
@@ -9120,7 +9252,7 @@ class App(ctk.CTk):
         self.entry_context_menu.add_separator()
         self.entry_context_menu.add_command(label="全て選択", command=lambda: self._entry_menu_action("select_all"))
 
-        for entry_widget in (self.trigger_entry, self.reply_entry):
+        for entry_widget in (self.trigger_entry, self.reply_box):
             entry_widget.bind("<Button-3>", self._show_entry_context_menu)
 
         kw_btn_frame = ctk.CTkFrame(edit_frame, fg_color="transparent")
@@ -9132,12 +9264,62 @@ class App(ctk.CTk):
         ctk.CTkButton(kw_btn_frame, text="🗑️ 削除", fg_color="red", hover_color="darkred",
                       command=self.delete_keyword, width=80).pack(side="left", padx=5)
 
-        # --- 手入力送信（Windowsでコピーした文をそのままエミュレータへ） ---
-        # ⚠️ 自動返信のスイッチと同じタブに置いている。手で送る直前に自動返信を
-        # 切る、という操作が必ずセットになるため、別タブに離すと片方を忘れて
-        # 自分の発言と自動返信が混ざる。
-        manual_frame = ctk.CTkFrame(self.tab_keywords)
-        manual_frame.pack(fill="x", padx=10, pady=(0, 10))
+        self.refresh_keyword_set_menu(select_set_id=None)
+
+    def _get_reply_text(self):
+        """返信ワードの欄の文字（最後に Tk が足す改行は含めない）"""
+        return self.reply_box.get("1.0", "end-1c")
+
+    def _set_reply_text(self, text):
+        """返信ワードの欄の文字を入れ替え、高さを中身に合わせる"""
+        self.reply_box.delete("1.0", "end")
+        if text:
+            self.reply_box.insert("1.0", text)
+        self.after_idle(self._fit_reply_box)
+
+    def _fit_reply_box(self):
+        self._fit_textbox_height(self.reply_box, KEYWORD_REPLY_MIN_LINES, KEYWORD_REPLY_MAX_LINES)
+
+    def _fit_textbox_height(self, box, min_lines, max_lines):
+        """
+        CTkTextbox の高さを、中身の表示行数（折り返しを含む）に合わせる。max_lines を超えたら、その高さで止めて中でスクロールする。
+        ⚠️ 中身の高さ（実際の画素）と、今見えている高さの差だけ直す。CTk の height は拡大率(125%など)をかける前の値で、
+           内側の余白も CTk が足すので、行の高さから直接は計算しない。
+        """
+        inner = getattr(box, "_textbox", None)
+        try:
+            if inner is None or not box.winfo_exists():
+                return
+            if inner.winfo_height() <= 1:
+                return              # まだ並べ終わっていない（並んだら <Configure> でもう一度呼ばれる）
+            # 文字が並ぶところの高さ（tk.Text の縁・上下の余白を除く。除かないと最後の行が少し欠ける）
+            inset = 2 * sum(int(float(inner.cget(name))) for name in ("borderwidth", "highlightthickness", "pady"))
+            visible = inner.winfo_height() - inset
+            line = tkfont.Font(font=inner.cget("font")).metrics("linespace")
+            content = text_count(inner, "update", "ypixels")
+            want = max(line * min_lines, min(content, line * max_lines))
+            if abs(want - visible) < 2:
+                return
+            desired = float(box.cget("height"))
+            scale = box.winfo_height() / desired if desired > 0 else 1.0
+            box.configure(height=max(1, round(desired + (want - visible) / max(scale, 0.1))))
+        except (tk.TclError, ValueError):
+            pass
+
+    # --- 手入力送信タブ ---
+    def build_manual_tab(self):
+        """
+        手入力送信（Windowsでコピーした文をそのままエミュレータへ）。
+        2026-12-10 本人「手入力送信やその関連機能を別枠でキーワード設定とタイマーの間で」。前はキーワード設定タブの下にあった。
+        ⚠️ 前は「自動返信のスイッチと同じタブに置く。手で送る直前に自動返信を切る、という操作が必ずセットになるため、
+           別タブに離すと片方を忘れて自分の発言と自動返信が混ざる」としていた。スイッチはメインタブへ移したので、
+           ここにも同じスイッチを置く（同じ変数につながっている）。
+        """
+        self.manual_auto_reply_switch, note = self._build_auto_reply_switch(self.tab_manual)
+        note.configure(text="（メインタブのスイッチと同じです。手で送るあいだ自動返信を止めたいときに）")
+
+        manual_frame = ctk.CTkFrame(self.tab_manual)
+        manual_frame.pack(fill="both", expand=True, padx=10, pady=(5, 10))
 
         manual_header = ctk.CTkFrame(manual_frame, fg_color="transparent")
         manual_header.pack(fill="x", padx=8, pady=(6, 0))
@@ -9184,13 +9366,12 @@ class App(ctk.CTk):
         self.manual_boxes_frame = ctk.CTkScrollableFrame(
             manual_frame, height=175, fg_color="transparent"
         )
-        self.manual_boxes_frame.pack(fill="x", padx=8, pady=(4, 8))
+        # 窓の余った高さはここへ回す（それぞれの欄は、中身の行数に合わせて高さが変わる。_fit_manual_box）
+        self.manual_boxes_frame.pack(fill="both", expand=True, padx=8, pady=(4, 8))
 
         self.manual_boxes = []
         for _ in range(self.get_manual_box_count()):
             self._create_manual_send_box(save=False)
-
-        self.refresh_keyword_set_menu(select_set_id=None)
 
     # --- キーワードセット管理 ---
     def refresh_keyword_set_menu(self, select_set_id=None):
@@ -9231,7 +9412,7 @@ class App(ctk.CTk):
         self.current_keyword_set_id = selected_set["id"]
         self.keyword_set_enabled_var.set(selected_set["enabled"])
         self.trigger_entry.delete(0, tk.END)
-        self.reply_entry.delete(0, tk.END)
+        self._set_reply_text("")
         self.refresh_keyword_listbox()
 
     def on_keyword_set_enabled_toggle(self):
@@ -9241,6 +9422,13 @@ class App(ctk.CTk):
             state_text = "有効" if enabled else "無効"
             set_name = self.keyword_set_var.get()
             self.append_log(f"⚙️ セット「{set_name}」を{state_text}にしました。")
+            if enabled:
+                # 同じ検知ワードがほかの有効なセットにもあれば、後から有効にしたこのセットのペアを使う（DatabaseManager.set_keyword_set_enabled）
+                overrides = self.db.get_keyword_overrides(self.current_keyword_set_id)
+                if overrides:
+                    others = "・".join(f"「{name}」" for name in dict.fromkeys(name for name, _ in overrides))
+                    self.append_log(f"💡 同じ検知ワードのペア（{len(overrides)}件）が、有効なセット{others}にもあります。"
+                                    f"後から有効にした「{set_name}」の返信を使います。")
             self.refresh_keyword_set_menu(select_set_id=self.current_keyword_set_id)
         else:
             messagebox.showerror("エラー", f"セットの有効/無効切り替えに失敗しました。\n\n詳細: {err}")
@@ -9329,13 +9517,14 @@ class App(ctk.CTk):
             pass
 
     def _refresh_auto_reply_hint(self):
-        """スイッチの効き方を言葉で添える（下の一覧との関係が見ただけでは分からないため）"""
+        """メインタブのスイッチの効き方を言葉で添える（キーワードタブの☑との関係が見ただけでは分からないため）"""
+        hint = getattr(self, "auto_reply_hint", None)
+        if hint is None:
+            return
         if self.auto_reply_var.get():
-            self.auto_reply_hint.configure(
-                text="☑ のペアが一致したら自動で返信します。")
+            hint.configure(text="キーワードタブの ☑ のペアが一致したら自動で返信します。")
         else:
-            self.auto_reply_hint.configure(
-                text="OFFの間は自動で返信しません（下の☑はそのまま保たれます）。")
+            hint.configure(text="OFFの間は自動で返信しません（キーワードタブの☑はそのまま保たれます）。")
 
     def on_auto_reply_toggle(self):
         """キーワード自動返信のON/OFF。監視は止めず、自動での送信だけを切る"""
@@ -9422,6 +9611,9 @@ class App(ctk.CTk):
         # 貼り付けは文字が入る前にイベントが来るため、after_idleで数え直す
         for seq in ("<KeyRelease>", "<<Paste>>", "<<Cut>>"):
             box.bind(seq, lambda e: self.after_idle(self._refresh_manual_counts))
+        # 欄の高さを中身の行数に合わせる（MANUAL_BOX_MIN_LINES〜MAX_LINES。2026-12-10 本人「入力欄の1行分しか見えてない」）
+        for seq in ("<KeyRelease>", "<<Paste>>", "<<Cut>>", "<Configure>"):
+            box.bind(seq, lambda e, b=box: self.after_idle(lambda: self._fit_manual_box(b)))
 
         entry = {"row": row, "box": box, "count": count_label, "index": index_label}
         remove_btn.configure(command=lambda en=entry: self.remove_manual_send_box(en))
@@ -9432,6 +9624,9 @@ class App(ctk.CTk):
         if save:
             self.db.save_setting(MANUAL_SEND_BOX_COUNT_SETTING, len(self.manual_boxes))
         return entry
+
+    def _fit_manual_box(self, box):
+        self._fit_textbox_height(box, MANUAL_BOX_MIN_LINES, MANUAL_BOX_MAX_LINES)
 
     def add_manual_send_box(self):
         if self._create_manual_send_box() is not None:
@@ -9537,6 +9732,7 @@ class App(ctk.CTk):
         # 受け付けられたときだけ消す。失敗時に消すと打ち直しになる
         for entry in entries:
             entry["box"].delete("1.0", "end")
+            self.after_idle(lambda b=entry["box"]: self._fit_manual_box(b))
         self._refresh_manual_counts()
         self.append_log(f"📨 {label}{message}")
 
@@ -15309,6 +15505,12 @@ class App(ctk.CTk):
             # 無効なペアはグレー表示にして、ひと目で区別できるようにする
             if not row["enabled"]:
                 self.keyword_listbox.itemconfig(index, fg="#7a7a7a")
+        # 一覧の高さをペアの数に合わせる（空いた行が、検知ワードの欄の上の隙間に見えないように。KEYWORD_LIST_MIN_ROWS）
+        self.keyword_listbox.configure(height=max(KEYWORD_LIST_MIN_ROWS, min(len(rows), KEYWORD_LIST_MAX_ROWS)))
+        if len(rows) > KEYWORD_LIST_MAX_ROWS:
+            self.keyword_list_scroll.pack(side="right", fill="y", pady=5, before=self.keyword_listbox)
+        else:
+            self.keyword_list_scroll.pack_forget()
 
     def _selected_keyword_row(self):
         """一覧で選択中のペア情報を返す（未選択ならNone）"""
@@ -15327,8 +15529,7 @@ class App(ctk.CTk):
             target = row.get("target") or KEYWORD_TARGET_ANY
             self.keyword_target_var.set(KEYWORD_TARGET_LABELS.get(target, KEYWORD_TARGET_LABELS[KEYWORD_TARGET_ANY]))
             self._set_trigger_entry(row["trigger"], editable=target not in KEYWORD_EVENT_TARGETS)
-            self.reply_entry.delete(0, tk.END)
-            self.reply_entry.insert(0, row["reply"])
+            self._set_reply_text(row["reply"])
 
     def _selected_keyword_target(self):
         """「対象」で選んでいるもの（KEYWORD_TARGET_* か KEYWORD_EVENT_TARGETS のキー）"""
@@ -15383,7 +15584,7 @@ class App(ctk.CTk):
         target = self._selected_keyword_target()
         # お知らせの種類で反応するペアは、検知ワードの欄に決まった見出しを入れる（打った文字は使わない）
         k = KEYWORD_EVENT_TARGETS[target] if target in KEYWORD_EVENT_TARGETS else self.trigger_entry.get().strip()
-        v = self.reply_entry.get().strip()
+        v = self._get_reply_text().strip()
         if target not in KEYWORD_EVENT_TARGETS and k in KEYWORD_EVENT_TARGETS.values():
             messagebox.showwarning("対象の確認", f"「{k}」は、お知らせの種類で反応するときの見出しです。\n"
                                              "「対象」でその種類を選んでください。")
@@ -15393,7 +15594,7 @@ class App(ctk.CTk):
             if success:
                 self.refresh_keyword_listbox()
                 self._set_trigger_entry("", editable=True)
-                self.reply_entry.delete(0, tk.END)
+                self._set_reply_text("")
                 self.keyword_target_var.set(KEYWORD_TARGET_LABELS[KEYWORD_TARGET_ANY])
                 set_name = self.keyword_set_var.get()
                 note = "" if target == KEYWORD_TARGET_ANY else f"（対象: {KEYWORD_TARGET_LABELS[target]}）"
@@ -15413,7 +15614,7 @@ class App(ctk.CTk):
         if success:
             self.refresh_keyword_listbox()
             self.trigger_entry.delete(0, tk.END)
-            self.reply_entry.delete(0, tk.END)
+            self._set_reply_text("")
             self.append_log(f"🗑️ キーワードを削除しました:「{k}」")
         else:
             messagebox.showerror("削除エラー", f"キーワードの削除に失敗しました。\n\n詳細: {err}")
