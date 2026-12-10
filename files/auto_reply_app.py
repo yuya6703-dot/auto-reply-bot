@@ -4843,6 +4843,41 @@ class MuMuController:
         return data
 
     @staticmethod
+    def background_frame_limit_of(settings):
+        """
+        インスタンスの設定（setting -a の中身）から、「フレームレートを動的に調整」が ON のときの、操作していない窓の
+        フレームレートの上限を返す。OFF・上限がふだんと同じ（下がらない）・読めないときは None
+        """
+        if not isinstance(settings, dict):
+            return None
+        if str(settings.get("dynamic_adjust_frame_rate", "")).strip().lower() != "true":
+            return None
+        try:
+            low = int(str(settings.get("dynamic_low_frame_rate_limit", "")).strip())
+        except ValueError:
+            return None
+        try:
+            high = int(str(settings.get("max_frame_rate", "")).strip())
+        except ValueError:
+            high = 0
+        if high and low >= high:
+            return None
+        return low
+
+    def background_frame_limit(self, index=None):
+        """
+        MuMu の窓が後ろにある（操作していない）ときにフレームレートを下げる設定なら、その上限。下げないなら None。読むだけ。
+        ⚠️ 2026-12-10 実測: 本人の MuMu は ON・上限5で、メインモニターで別の作業をしているあいだ、返信が遅れたり送れなかったりした
+        """
+        resolved = self.resolve_index(index)
+        if resolved is None:
+            return None
+        data = self._parse_json(self._run(["setting", "-v", str(resolved), "-a"], timeout=20))
+        if self._error_message(data):
+            return None
+        return self.background_frame_limit_of(data)
+
+    @staticmethod
     def is_android_ready(info):
         """Androidが起動しきっているか。ここがTrueにならないとadb接続もアプリ起動もできない。"""
         if not info:
@@ -5495,6 +5530,9 @@ class AutoReplyWorker:
                 self._recent_reply_texts.pop(0)
 
     # --- エミュレータ接続 ---
+    # MuMu の「フレームレートを動的に調整」を確かめたか（監視・タスクを始めるたびに False に戻す）
+    _frame_limit_checked = False
+
     def _prepare_mumu(self, launch_app=True):
         """
         設定に応じてMuMu本体と対象アプリを起動し、接続すべき 'host:port' を返す。
@@ -5535,6 +5573,10 @@ class AutoReplyWorker:
         address = self.mumu.get_adb_address(info)
         if address:
             self.log(f"📱 MuMuが示すadbの接続先: {address}")
+        # MuMu の窓が後ろにあると遅くなる設定なら知らせる（監視・タスクを始めるときに1回。つなぎ直しのたびには出さない）
+        if not self._frame_limit_checked:
+            self._frame_limit_checked = True
+            self._warn_background_frame_limit()
         return address
 
     def _connect_to_emulator(self):
@@ -5656,6 +5698,28 @@ class AutoReplyWorker:
         self._auto_chat_missing_message = chat_missing_message(xml, self._target_display)
         self.log(self._auto_chat_missing_message)
         return 0, w_height, w_height
+
+    def _warn_background_frame_limit(self):
+        """
+        MuMu の「フレームレートを動的に調整」が ON なら、開始のときに1回知らせる（読むだけ。設定は変えない）。
+        ⚠️ ON だと、MuMu の窓が後ろにあるあいだ（メインモニターで別の作業をしているときなど）、MuMu の中の画面の刻みが
+           1秒5回などに落ち、アプリの動きも同じだけ遅くなる。入力のシートが開くのが遅れ、返信が遅れたり送れなかったりした
+           （2026-12-10 実測: dumpsys display の mActiveRenderFrameRate=5.0。押してから文字が入るまで 2〜3秒 → 9〜16秒）
+        """
+        mumu = getattr(self, "mumu", None)
+        if mumu is None or self.db is None:
+            return
+        try:
+            if not mumu.is_available():
+                return
+            low = mumu.background_frame_limit(self.db.get_setting("mumu_instance_index", "") or None)
+        except Exception:
+            return
+        if low is None:
+            return
+        self.log(f"💡 MuMu の「フレームレートを動的に調整」が ON です。MuMu の窓が後ろにあるあいだ（メインモニターで別の作業を"
+                 f"しているときなど）は、MuMu の中の画面が1秒{low}回まで遅くなり、返信が遅れたり送れなかったりします。"
+                 "MuMu の設定でこれを OFF にすると、後ろにあってもふだんの速さで動きます。")
 
     def _log_active_keywords(self):
         """
@@ -6566,6 +6630,20 @@ class AutoReplyWorker:
                 self.log(f"👆 音声ルームの入力欄({ROOM_INPUT_ID})をタップしました。")
                 break
 
+        if not target_x and self._room_logic_applies():
+            # GRAVITY の音声ルームでは、入力欄(etText)だけを押す先にする。
+            # ⚠️ 下の探し方（下半分の「メッセージ」などを含む部品・押せる横長の枠）は、チャット欄の名前の行に当たる
+            #    （チャット欄は画面の下半分まで伸びている）。押すとプロフィールが開いていた（2026-12-10 21:11・21:35 の記録。
+            #    本人「メインモニターで他の作業をしながら同時に」）。読んだ画面が古い（画面が変わる途中だった）ことがあるので、
+            #    少し待って読み直し、それでも無ければ何も押さない
+            found = self._wait_room_input(d)
+            if found is None:
+                self.log(f"⚠️ 音声ルームの入力欄({ROOM_INPUT_ID})が見つからないので、何も押しませんでした（送っていません）。")
+                return False
+            (left, top, right, bottom), all_nodes = found
+            target_x, target_y = (left + right) / 2, (top + bottom) / 2
+            self.log(f"👆 音声ルームの入力欄({ROOM_INPUT_ID})をタップしました（読み直して見つけました）。")
+
         for node in ([] if target_x else nodes):
             t_match = self.re_text.search(node)
             d_match = self.re_desc.search(node)
@@ -6621,6 +6699,29 @@ class AutoReplyWorker:
 
         self.log("⚠️ 入力欄が見つかりませんでした。誤って別のものをタップしないよう、何もしません。")
         return False
+
+    # GRAVITY の音声ルームで、入力欄(etText)が見つかるまで画面を読み直して待つ上限（秒）。2026-12-10
+    ROOM_INPUT_WAIT = 2.0
+
+    def _wait_room_input(self, d):
+        """
+        画面を読み直して、ルームの入力欄(etText)の枠を探す。見つかれば (枠, 読み直した画面の全ノード)、
+        ROOM_INPUT_WAIT 秒待っても無ければ None。全ノードは、押す前に別アプリが重なっていないかを確かめるのに使う
+        """
+        deadline = time.monotonic() + self.ROOM_INPUT_WAIT
+        while self.is_running:
+            try:
+                xml = d.dump_hierarchy(compressed=True)
+                boxes = find_by_id(xml, ROOM_INPUT_ID, self._target_display)
+            except Exception:
+                boxes = []
+            else:
+                if boxes:
+                    return boxes[0], self.re_node.findall(xml)
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.3)
+        return None
 
     def _is_ime_node(self, node):
         """uiautomator2の入力補助バー(Switch IME / Send / Clear Text)の部品かどうか"""
@@ -6786,6 +6887,7 @@ class AutoReplyWorker:
         """
         deadline = time.monotonic() + wait
         refilled = False
+        dismissed = False
         while True:
             try:
                 xml = d.dump_hierarchy(compressed=True)
@@ -6793,6 +6895,14 @@ class AutoReplyWorker:
                 self.log(f"⚠️ 送信ボタンを探せませんでした: {e}")
                 return False
             hit = self._find_send_button(xml)
+            if (not hit and wait > 0 and not dismissed
+                    and self._auto_dismiss_dialog(d, self.re_node.findall(xml), xml)):
+                # 待っているあいだに「当選者」などのダイアログが出て、入力のシートを隠していた（2026-12-08・09・10 の記録 3回。
+                # 数秒後に監視の周回で閉じていたが、その返信は送れていなかった）。閉じてから、もう一度「送る」を待つ（1回だけ）
+                dismissed = True
+                deadline = max(deadline, time.monotonic() + wait)
+                time.sleep(0.6)
+                continue
             if hit and expected is not None and not self._input_text_matches(d, expected):
                 if refilled:
                     self.log("⚠️ 入力欄に文が入っていないので、送信ボタンは押しませんでした。")
@@ -7228,6 +7338,7 @@ class AutoReplyWorker:
         # 古い画面を相手にしてしまうため。
         self._target_display = None
         self._reset_room_return()
+        self._frame_limit_checked = False       # MuMu の窓が後ろにあると遅くなる設定かを、始めるときに1回だけ知らせる
         # AI へ渡す行も、始めた時点の画面は「前からあった」にする（前回の監視の続きにしない）
         self._reset_agent_bridge()
         try:
@@ -7574,7 +7685,16 @@ class AutoReplyWorker:
                     time.sleep(2)
                     try:
                         d = self._connect_to_emulator()
-                        y_min_internal, y_max_internal, w_height = self._calculate_y_bounds(d, screen_y1, screen_y2)
+                        # ⚠️ 範囲を選ばずに始めた監視（チャット欄で自動開始）には、選んだ範囲（PCの座標）が無い。範囲を選んだときの
+                        #    計算に None を渡して必ず落ち、つなぎ直せていても「再接続に失敗」と数えて、MuMu が起動し直したあとに
+                        #    自動停止していた（2026-12-09 の記録 6回。2026-12-10 本人「メインモニターで他の作業をしながら同時に」）
+                        if self._auto_range:
+                            y_min_internal, y_max_internal, w_height = self._auto_chat_bounds(d)
+                            # 「チャット欄が見つかりません」をここで出していれば、周回の中で同じ案内を繰り返さない（開始のときと同じ）
+                            chat_missing_logged = (self._auto_chat_missing_message or True) \
+                                if not self._auto_chat_found else False
+                        else:
+                            y_min_internal, y_max_internal, w_height = self._calculate_y_bounds(d, screen_y1, screen_y2)
                         half_y = w_height / 2
                         self.log("✅ 再接続に成功しました。監視を継続します。")
                         error_count = 0
@@ -7707,6 +7827,7 @@ class GravityTaskWorker(AutoReplyWorker):
         self._account_display = None
         self._minimized_room_accounts = []
         self._minimized_room_displays = []
+        self._frame_limit_checked = False       # MuMu の窓が後ろにあると遅くなる設定かを、始めるときに1回だけ知らせる
         d = None
         outcome = "stopped"
         try:
