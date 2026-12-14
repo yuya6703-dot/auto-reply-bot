@@ -146,11 +146,13 @@ PYTHONIOENCODING=utf-8 python tests/test_manual_send.py
 | `release_agent_db_upgrade.py` | タグの前 | 前の版の AgentStore で作った `agent_data.db`（AIタブの記録）を今のコードで開き、使った回数・費用・人格がそのまま、記憶の表と列が足され、2回開いても変わらないか。前の版の `files/` 一式を渡す（`git archive v1.9.0 files \| tar -x -C 前の版`） |
 | `release_verify_dist.py` | タグの前（手元のビルド）と、公開の後（CIのzip） | zipの形（exe名・UTF-8の印・アイコン）、利用者のデータ・秘密・開発用のファイル・手元のパスが入っていないか、exe の中に今回の機能の名前と `files/agent/` の全モジュールがあるか、分離した環境で起動して版・`error_log.txt`・前の版の設定の引き継ぎ・同じフォルダの2つ目は窓を作らない（v1.11.0）。**PyInstaller の入った Python で動かす。窓が10秒ほど出る** |
 | `release_update_e2e.py` | 公開の後 | 公開中の前の版を分離した環境で起動し、自動アップデートで新しい版に入れ替わるか（裏での用意・終了時の差し替え・バックアップ・設定の引き継ぎ）。**窓が1〜2分出る**。ログインなしの GitHub API を使う |
+| `release_run_test_on_exe.py` | タグの前（手元のビルド）と、公開の後（CIのzip） | exe に入っている本体（コンパイル済みの auto_reply_app）を相手に、`test_*.py` を1本流す（直した場面が配布物の本体でも直っているか）。テストの `import auto_reply_app` が exe の本体を使う。**PyInstaller の入った、exe と同じ版の Python で動かす**。agent は files/ から読む。画面は出ない（v1.13.1 で足した） |
 
 ```bash
 python tests/release_db_upgrade.py 前の版 作業フォルダ
 python tests/release_verify_dist.py auto_reply_app.zip 作業フォルダ 1.9.0 --strict-paths --old-src 前の版 --allow-error-log "keywordsテーブルにtarget列を追加しました"
 python tests/release_update_e2e.py 前の版のzip 新しい版のzip 作業フォルダ 前の版 1.8.0 1.9.0 --allow-error-log "keywordsテーブルにtarget列を追加しました"
+python tests/release_run_test_on_exe.py auto_reply_app.zip tests/test_room_return.py 作業フォルダ
 ```
 
 ⚠️ 起動は `LOCALAPPDATA`・`APPDATA`・`TEMP`・`USERPROFILE`・`PATH` を差し替えた環境で行う（スクリプトがやる）。アプリは起動時に、
