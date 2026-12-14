@@ -794,6 +794,18 @@ def format_hms(total_seconds):
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
+def format_span(total_seconds):
+    """ログに出す時間の長さ。45 → 「45秒」、200 → 「3分20秒」、600 → 「10分」、7500 → 「2時間5分」"""
+    total_seconds = max(0, int(round(total_seconds)))
+    h, rest = divmod(total_seconds, 3600)
+    m, s = divmod(rest, 60)
+    if h:
+        return f"{h}時間{m}分" if m else f"{h}時間"
+    if m:
+        return f"{m}分{s}秒" if s else f"{m}分"
+    return f"{s}秒"
+
+
 # ====================================================
 # 📋 デイリータスク（タスク画面の読み取り）
 # ====================================================
@@ -5148,6 +5160,8 @@ class AutoReplyWorker:
         self._last_swipe_at = None          # 最後になぞり終えた時刻（time.monotonic）
         self._scroll_checked_at = None      # なぞったあと、アプリが消えていないかを最後に確かめた時刻
         self._window_width_cache = None     # (画面の幅, 読んだ時刻, 読んだ端末)
+        self._last_input_error = ""         # 最後に送れなかった画面操作のエラー（_run_input に log_failure=False で送ったとき）
+        self._reset_scroll_report()
         # 自動返信で送った文（{名前} を差し込んだもの）。自分の発言の見分けに使う（_remember_own_text）
         self._recent_reply_texts = []
         # 範囲を選ばずに開始したか（チャット欄の枠を監視範囲にする）。_run_monitor が決める
@@ -6304,6 +6318,8 @@ class AutoReplyWorker:
     # 閉じきる前に2回目を押すと、2回目はミニプロフィールが閉じた後のルームに届き、ルームから出てしまう（小さくしたルームの丸も同じ:
     # ルームが開ききる前に2回目を押すと、開いたルームの同じ位置（席など）を押してしまう）
     ROOM_RETRY_SECONDS = 5.0
+    # 止めているあいだ（ルームの画面でない・チャット欄が見つからない）、「まだ止めている」と書く間隔（秒）
+    PAUSE_REMIND_SECONDS = 600.0
 
     def _reset_room_return(self):
         self._room_checked_at = None
@@ -6311,6 +6327,8 @@ class AutoReplyWorker:
         self._room_away = False         # ルームの画面でない（自動スクロールも入力もしない）
         self._room_away_since = None
         self._room_paused = False       # 止めたとログに出したか（再開したときに出すため）
+        self._room_paused_at = None     # 止めた時刻（再開したときに、止めていた長さを出す）
+        self._room_reminded_at = None   # 「まだ止めている」を最後に出した時刻（PAUSE_REMIND_SECONDS ごと）
         self._room_return_key = None
         self._room_return_tries = 0
         self._room_last_press = None     # (押した時刻, 押したときの前面の画面)
@@ -6365,11 +6383,24 @@ class AutoReplyWorker:
         if not self._room_away:
             if self._room_paused:
                 self._room_paused = False
-                self.log("▶️ 音声ルームの画面に戻ったので、自動スクロールと入力を再開します。")
+                paused = f"（{format_span(time.monotonic() - self._room_paused_at)}止めていました）" \
+                    if self._room_paused_at is not None else ""
+                self.log(f"▶️ 音声ルームの画面に戻ったので、自動スクロールと入力を再開します{paused}。")
                 self._agent_note("▶️ 音声ルームの画面に戻ったので、また読み始めます。")
             return False
+        where = {ROOM_SHEET: "ルームの上にシートが開いている", ROOM_BUBBLE: "ルームを小さくしている"}.get(
+            action, f"{top.rsplit('.', 1)[-1] or '別の画面'}が開いている")
+        now = time.monotonic()
+        if self._room_paused and self._room_paused_at is not None \
+                and now - self._room_reminded_at >= self.PAUSE_REMIND_SECONDS:
+            # ⚠️ 止めた・再開したの2行だけだと、長く止めているあいだ、ログを見ても止まっていることに気づけない
+            #    （2026-12-14 は「止めます」から「再開します」まで8時間半。2026-12-15 本人「自動スクロールされない時のログとか」）
+            self._room_reminded_at = now
+            self.log(f"⏸️ まだ音声ルームの画面ではない（{where}）ので、自動スクロールと入力を止めています"
+                     f"（{format_span(now - self._room_paused_at)}）。")
         if not self._room_paused:
             self._room_paused = True
+            self._room_paused_at = self._room_reminded_at = now
             package = self._monitor_target_package()
             if (action == ROOM_LOST and top and top.partition("/")[0] != package and self._last_swipe_at is not None
                     and time.monotonic() - self._last_swipe_at <= self.SCROLL_BLAME_SECONDS):
@@ -6377,8 +6408,6 @@ class AutoReplyWorker:
                 # （「いつの間にか設定アプリ/ホーム画面」の犯人を残す。2026-11-14 見直し: 出なくなっていた）
                 self.log(f"🔀 【スクロール】の直後に対象アプリが表示から消えました"
                          f"（今見えているのは {top.partition('/')[0]} / 対象は {package}）")
-            where = {ROOM_SHEET: "ルームの上にシートが開いている", ROOM_BUBBLE: "ルームを小さくしている"}.get(
-                action, f"{top.rsplit('.', 1)[-1] or '別の画面'}が開いている")
             if self._room_auto_return_enabled() and action != ROOM_LOST:
                 then = "音声ルームの画面に戻してから再開します。"
             elif action == ROOM_LOST:
@@ -6559,18 +6588,25 @@ class AutoReplyWorker:
     # 成功したように見える。出力の中身で判断するしかない。
     INPUT_ERROR_HINTS = ("error", "exception", "not found", "usage:", "denied", "failed")
 
-    def _run_input(self, d, *args):
-        """`input` を対象アプリのディスプレイへ送り、失敗らしき出力があれば知らせる"""
+    def _run_input(self, d, *args, log_failure=True):
+        """
+        `input` を対象アプリのディスプレイへ送り、失敗らしき出力があれば知らせる。
+        log_failure=False なら知らせず、理由を self._last_input_error に残す（呼んだ側がまとめて書くとき。自動スクロール）
+        """
         command = self._input_command(*args)
+        self._last_input_error = ""
         try:
             result = d.shell(command)
         except Exception as e:
-            self.log(f"⚠️ 画面操作を送れませんでした（{args[0]}）: "
-                     f"{str(e).splitlines()[0][:100]}")
+            self._last_input_error = (str(e).splitlines() or [type(e).__name__])[0][:100]
+            if log_failure:
+                self.log(f"⚠️ 画面操作を送れませんでした（{args[0]}）: {self._last_input_error}")
             return False
         output = (getattr(result, "output", result) or "")
         if isinstance(output, str) and any(h in output.lower() for h in self.INPUT_ERROR_HINTS):
-            self.log(f"⚠️ 画面操作が失敗した可能性があります: {command} → {output.strip()[:120]}")
+            self._last_input_error = output.strip()[:120]
+            if log_failure:
+                self.log(f"⚠️ 画面操作が失敗した可能性があります: {command} → {self._last_input_error}")
             return False
         return True
 
@@ -6578,9 +6614,10 @@ class AutoReplyWorker:
         """対象アプリのディスプレイをタップする"""
         return self._run_input(d, "tap", int(x), int(y))
 
-    def _swipe(self, d, x1, y1, x2, y2, duration_ms=200):
+    def _swipe(self, d, x1, y1, x2, y2, duration_ms=200, log_failure=True):
         """対象アプリのディスプレイをなぞる"""
-        return self._run_input(d, "swipe", int(x1), int(y1), int(x2), int(y2), int(duration_ms))
+        return self._run_input(d, "swipe", int(x1), int(y1), int(x2), int(y2), int(duration_ms),
+                               log_failure=log_failure)
 
     def _keyevent(self, d, keycode):
         """対象アプリのディスプレイへキーを送る"""
@@ -7162,9 +7199,15 @@ class AutoReplyWorker:
         self._check_after_action(d, "BACKキー")
 
     def _scroll_down(self, d, y_min, y_max, silent=False, xml_dump=None):
+        """
+        チャット欄を下へなぞって最新を出す。なぞらなかったときは、理由を _note_scroll_skipped へ渡す
+        （まとめて書く。2026-12-15 本人「自動スクロールされない時のログとか残すようにしてほしい」）
+        """
         # エミュレータ自動スクロールがオフの場合は一切スクロールしない（定期分・送信直後分の両方）
         if self.db.get_setting("emulator_auto_scroll", "1") != "1":
+            self._note_scroll_off()
             return
+        self._scroll_off_noted = False
 
         center_x = self._window_width(d) // 2
 
@@ -7172,53 +7215,139 @@ class AutoReplyWorker:
         start_y = int(y_max - margin)
         end_y = int(y_min + margin)
 
-        if start_y > end_y + 50:
-            if self._room_logic_applies():
-                # ⚠️ なぞる直前に、いちばん上がルームの画面かを読み直す（周回の始めに読んだあとにミニプロフィールが開くと、
-                #    その音量の目盛りの上をなぞってしまう。こまめになぞるほど当たりやすい。2026-11-14 見直し）
-                history = self._room_history(d)
-                if history and not is_voice_room_screen(history[0]):
-                    self._room_away, self._room_checked_at = True, None     # 次の周回で止めて、ルームに戻す
-                    return
-                # ⚠️ なぞり始めは、押せる部品の無い所にする。MuMu が重く、指を置いてから動かすまでが遅れると、
-                #    なぞりが「置いて離すだけ」（タップ）として届き、なぞり始めの部品を押す（ミッションの札・アナウンスの画像
-                #    など。とても速い（0.05秒）ほど起きやすい。2026-11-14 見直し）。空いた所が無ければ、この回はなぞらない
-                if xml_dump is None:
-                    try:
-                        xml_dump = d.dump_hierarchy(compressed=True)
-                    except Exception:
-                        return
-                start_x = scroll_start_x(xml_dump, self._target_display, start_y, self._window_width(d))
-                if start_x is None:
-                    return
-                center_x = start_x
-            if not silent:
-                self.log("⏬ 画面をスクロールして最新を表示します...")
-            try:
-                self._swipe(d, center_x, start_y, center_x, end_y,
-                            duration_ms=int(round(self._scroll_swipe_seconds * 1000)))
-                self._last_swipe_at = time.monotonic()
-            except Exception as e:
-                # スクロールは補助的な操作なので、失敗しても監視自体は続行する。
-                # 特にエミュレータで別アプリのウインドウが前面に出ていると
-                # 「Injecting to another application requires INJECT_EVENTS permission」
-                # (SecurityException) が出るが、これは一時的で監視の続行には支障がない。
-                # 以前はこの例外がループのエラー処理まで伝播し、接続断と誤判定されて
-                # 毎回フル再接続が走っていた。
-                if not silent:
-                    self.log(f"⚠️ 画面のスクロールに失敗しました（監視は継続します）: {str(e)[:80]}")
+        if start_y <= end_y + 50:
+            self._note_scroll_skipped(
+                "short", f"チャット欄の高さが {int(y_max - y_min)}px しかなく、なぞる幅が無い"
+                         "（キーボードやシートで狭くなっているかもしれません）")
+            return
+        if self._room_logic_applies():
+            # ⚠️ なぞる直前に、いちばん上がルームの画面かを読み直す（周回の始めに読んだあとにミニプロフィールが開くと、
+            #    その音量の目盛りの上をなぞってしまう。こまめになぞるほど当たりやすい。2026-11-14 見直し）
+            history = self._room_history(d)
+            if history and not is_voice_room_screen(history[0]):
+                # ここでは書かない（次の周回の _room_gate が「⏸️ 音声ルームの画面ではない」と書く）
+                self._room_away, self._room_checked_at = True, None     # 次の周回で止めて、ルームに戻す
                 return
-            # 別アプリへ切り替わったかの確認は、silentでも行う。
-            # このスクロールが一番回数の多い操作であり、ここを黙らせると
-            # 「いつの間にか設定アプリ/ホーム画面」の犯人を名指しできなくなる。
-            # ⚠️ 以前はなぞるたびに0.5秒待ってから確かめていた。なぞる間隔を短くできるようにしたので（2026-11-14）、
-            #    確かめるのは3秒に1回だけにし、待たない（待つと、その周回だけなぞる間隔が延びる）。
-            #    GRAVITY のときは、なぞった直後に別のアプリが前に出ると、次の周回の _room_gate が止めるときに
-            #    「スクロールの直後」と名指しする（SCROLL_BLAME_SECONDS）
-            now = time.monotonic()
-            if self._scroll_checked_at is None or now - self._scroll_checked_at >= self.SCROLL_CHECK_SECONDS:
-                self._scroll_checked_at = now
-                self._check_after_action(d, "スクロール")
+            # ⚠️ なぞり始めは、押せる部品の無い所にする。MuMu が重く、指を置いてから動かすまでが遅れると、
+            #    なぞりが「置いて離すだけ」（タップ）として届き、なぞり始めの部品を押す（ミッションの札・アナウンスの画像
+            #    など。とても速い（0.05秒）ほど起きやすい。2026-11-14 見直し）。空いた所が無ければ、この回はなぞらない
+            if xml_dump is None:
+                try:
+                    xml_dump = d.dump_hierarchy(compressed=True)
+                except Exception as e:
+                    self._note_scroll_skipped("dump", f"なぞる前に画面を読み取れなかった: {str(e)[:80]}")
+                    return
+            start_x = scroll_start_x(xml_dump, self._target_display, start_y, self._window_width(d))
+            if start_x is None:
+                self._note_scroll_skipped(
+                    "no_spot", f"なぞり始めの高さ（Y {start_y}px）の横一列が、押せる部品でふさがっている")
+                return
+            center_x = start_x
+        if not silent:
+            self.log("⏬ 画面をスクロールして最新を表示します...")
+        try:
+            # 送れなかったことは、ここではなくまとめて書く（0.5秒ごとになぞる設定で、1回ごとに書くと1分に120行になる）
+            if not self._swipe(d, center_x, start_y, center_x, end_y,
+                               duration_ms=int(round(self._scroll_swipe_seconds * 1000)), log_failure=False):
+                self._note_scroll_skipped(
+                    "swipe", f"なぞる操作を送れなかった: {self._last_input_error or '理由は分かりません'}")
+                return
+            self._last_swipe_at = time.monotonic()
+        except Exception as e:
+            # スクロールは補助的な操作なので、失敗しても監視自体は続行する。
+            # 特にエミュレータで別アプリのウインドウが前面に出ていると
+            # 「Injecting to another application requires INJECT_EVENTS permission」
+            # (SecurityException) が出るが、これは一時的で監視の続行には支障がない。
+            # 以前はこの例外がループのエラー処理まで伝播し、接続断と誤判定されて
+            # 毎回フル再接続が走っていた。
+            self._note_scroll_skipped("swipe", f"なぞる操作でエラーになった: {str(e)[:80]}")
+            return
+        self._note_scrolled()
+        # 別アプリへ切り替わったかの確認は、silentでも行う。
+        # このスクロールが一番回数の多い操作であり、ここを黙らせると
+        # 「いつの間にか設定アプリ/ホーム画面」の犯人を名指しできなくなる。
+        # ⚠️ 以前はなぞるたびに0.5秒待ってから確かめていた。なぞる間隔を短くできるようにしたので（2026-11-14）、
+        #    確かめるのは3秒に1回だけにし、待たない（待つと、その周回だけなぞる間隔が延びる）。
+        #    GRAVITY のときは、なぞった直後に別のアプリが前に出ると、次の周回の _room_gate が止めるときに
+        #    「スクロールの直後」と名指しする（SCROLL_BLAME_SECONDS）
+        now = time.monotonic()
+        if self._scroll_checked_at is None or now - self._scroll_checked_at >= self.SCROLL_CHECK_SECONDS:
+            self._scroll_checked_at = now
+            self._check_after_action(d, "スクロール")
+
+    # --- 自動スクロールをしなかったことを書く（2026-12-15 本人「自動スクロールされない時のログとか残すようにしてほしい」）
+    # ⚠️ 1回ごとには書かない。本人の設定は0.5秒ごとで、なぞれない画面が続くと1分に120行になり、ほかのログが流れて読めなくなる。
+    #    書くのは「しなかった最初の1回（理由つき）」「続くあいだ1分ごとのまとめ（回数と理由）」「なぞれるようになった1回」だけ
+    SCROLL_REPORT_SECONDS = 60.0
+    # 画面を1回読むのにこれ以上かかったら書く（読んでいるあいだは、なぞるのも返信もできない。MuMu が重いと長くなる）
+    SLOW_READ_SECONDS = 2.0
+
+    def _reset_scroll_report(self):
+        self._scroll_off_noted = False          # 自動スクロールが OFF なことを書いたか（ON に戻ったら、また書けるようにする）
+        self._scroll_streak = None              # なぞれない状態が続いている間: [始めた時刻, 回数, 書いたか]
+        self._scroll_reported_at = None         # この係が最後に書いた時刻
+        self._scroll_window = [0, 0, {}]        # 最後に書いてからの [なぞらなかった回数, なぞった回数, {理由の種類: [回数, 文]}]
+        self._slow_read_reported_at = None
+
+    def _note_scroll_off(self):
+        if not self._scroll_off_noted:
+            self._scroll_off_noted = True
+            self.log("⏸️ エミュレータの自動スクロールが OFF なので、自動スクロールはしません（メインタブの「エミュレータを自動スクロール」で ON にできます）。")
+
+    def _note_scroll_skipped(self, key, reason):
+        """自動スクロールをしなかった（なぞらなかった）。key は理由の種類（まとめで数える）、reason は書く文"""
+        now = time.monotonic()
+        if self._scroll_streak is None:
+            self._scroll_streak = [now, 0, False]
+        self._scroll_streak[1] += 1
+        window = self._scroll_window
+        window[0] += 1
+        window[2].setdefault(key, [0, reason])
+        window[2][key][0] += 1
+        window[2][key][1] = reason
+        if self._scroll_reported_at is not None and now - self._scroll_reported_at < self.SCROLL_REPORT_SECONDS:
+            return
+        if window[0] == 1:
+            self.log(f"⏸️ 自動スクロールをしませんでした。理由: {reason}。続くあいだは1分ごとにまとめて書きます。")
+        else:
+            self._log_scroll_summary(now)
+        self._scroll_streak[2] = True
+        self._scroll_reported_at = now
+        self._scroll_window = [0, 0, {}]
+
+    def _note_scrolled(self):
+        """自動スクロールでなぞれた"""
+        now = time.monotonic()
+        self._scroll_window[1] += 1
+        streak, self._scroll_streak = self._scroll_streak, None
+        if streak and streak[2]:
+            self.log(f"▶️ 自動スクロールを再開しました（止まっていた{format_span(max(1.0, now - streak[0]))}のあいだに"
+                     f" {streak[1]}回なぞれませんでした）。")
+            self._scroll_reported_at = now
+            self._scroll_window = [0, 0, {}]
+        elif self._scroll_window[0] and now - self._scroll_reported_at >= self.SCROLL_REPORT_SECONDS:
+            # なぞれない回が、なぞれる回にまじる（書く間もなく直る）ときも、1分に1回はまとめて書く
+            self._log_scroll_summary(now)
+            self._scroll_reported_at = now
+            self._scroll_window = [0, 0, {}]
+
+    def _log_scroll_summary(self, now):
+        skipped, scrolled, reasons = self._scroll_window
+        detail = "／".join(f"{text}（{count}回）"
+                          for text, count in sorted(((t, c) for c, t in reasons.values()), key=lambda r: -r[1])[:3])
+        self.log(f"⏸️ 自動スクロールをしなかった回があります（ここ{format_span(now - self._scroll_reported_at)}で"
+                 f" なぞらなかった {skipped}回・なぞった {scrolled}回）。理由: {detail}")
+
+    def _note_read_seconds(self, seconds):
+        """監視の1周で画面を読むのにかかった秒。長ければ1分に1回まで書く"""
+        if seconds < self.SLOW_READ_SECONDS:
+            return
+        now = time.monotonic()
+        if self._slow_read_reported_at is not None and now - self._slow_read_reported_at < self.SCROLL_REPORT_SECONDS:
+            return
+        self._slow_read_reported_at = now
+        self.log(f"⏱️ 画面を1回読むのに{seconds:.1f}秒かかりました（読んでいるあいだは、自動スクロールも返信もできません。"
+                 "MuMu が重いと長くなります。続くときは1分に1回だけ書きます）。")
 
     # なぞったあと、アプリが消えていないかを確かめる間隔（秒）
     SCROLL_CHECK_SECONDS = 3.0
@@ -7442,6 +7571,7 @@ class AutoReplyWorker:
         # 古い画面を相手にしてしまうため。
         self._target_display = None
         self._reset_room_return()
+        self._reset_scroll_report()             # 自動スクロールをしなかったことの書き方も、前回の監視から持ち越さない
         self._frame_limit_checked = False       # MuMu の窓が後ろにあると遅くなる設定かを、始めるときに1回だけ知らせる
         # AI へ渡す行も、始めた時点の画面は「前からあった」にする（前回の監視の続きにしない）
         self._reset_agent_bridge()
@@ -7466,6 +7596,8 @@ class AutoReplyWorker:
         # （出した案内の文を覚える。入力欄が開いた・閉じたなど、理由が変わったら出し直す）
         chat_missing_logged = (getattr(self, "_auto_chat_missing_message", None) or True) \
             if self._auto_range and not self._auto_chat_found else False
+        # チャット欄が見つからなくなった時刻と、「まだ見つからない」を最後に書いた時刻（PAUSE_REMIND_SECONDS ごとに書く）
+        chat_missing_since = chat_missing_reminded_at = time.monotonic() if chat_missing_logged else None
 
         half_y = w_height / 2
 
@@ -7518,7 +7650,9 @@ class AutoReplyWorker:
                 # 有効なセットのみ。短時間キャッシュしつつ再読み込みして設定変更に追従する
                 keywords_map, cooldown_enabled, cooldown_seconds = self._get_runtime_config()
 
+                read_started = time.monotonic()
                 xml_dump = d.dump_hierarchy(compressed=True)
+                self._note_read_seconds(time.monotonic() - read_started)
                 # 対象アプリがどのディスプレイに出ているかを毎回確かめる。
                 # MuMuは複数画面を同時に動かすため、ここを間違えると
                 # 読み取りはできるのに操作だけ別の画面へ届く。
@@ -7563,6 +7697,14 @@ class AutoReplyWorker:
                         self.log(message)
                         self._agent_note(message)
                         chat_missing_logged = message
+                    now = time.monotonic()
+                    if chat_missing_since is None:
+                        chat_missing_since = chat_missing_reminded_at = now
+                    elif now - chat_missing_reminded_at >= self.PAUSE_REMIND_SECONDS:
+                        # ⚠️ 長く見つからないあいだ、ログを見ても止まっていることに気づけない（_room_gate の「まだ止めている」と同じ）
+                        chat_missing_reminded_at = now
+                        self.log(f"⏳ まだ音声ルームのチャット欄が見つからないので、読み取りと自動スクロールを止めています"
+                                 f"（{format_span(now - chat_missing_since)}）。")
                     # ルームに戻ったときの画面は「前からあった」にする（出ている間の発言に今さら反応しない）
                     self._reset_agent_bridge()
                     # うまく回った周回なので、連続エラーの数を戻す（上の、止めている周回と同じ）
@@ -7574,6 +7716,7 @@ class AutoReplyWorker:
                     self.log(f"💬 チャット欄が見えるようになったので、読み始めます（Y {y_min_internal}〜{y_max_internal}px）。")
                     self._agent_note("💬 チャット欄が見えるようになったので、また読み始めます。")
                     chat_missing_logged = False
+                chat_missing_since = None
 
                 # 手入力送信の待ちがあれば、キーワード判定より先に送る。
                 # 人がいま送ろうとしている文を後回しにすると、会話の順序が入れ替わる。

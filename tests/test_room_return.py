@@ -72,6 +72,7 @@ SCREENS = {                       # 名前: (画面のクラス, 画面の読み
     "passport": (PASSPORT, PASSPORT_XML), "gift": (ROOM, GIFT_SHEET), "typing": (ROOM, INPUT_SHEET),
     "web_stuck": (WEB, NO_BUBBLE), "other": (f"{OTHER}/{OTHER}.Main", OTHER_XML),
     "room_notice": (ROOM, ANNOUNCE), "room_blocked": (ROOM, BLOCKED),
+    "room_nochat": (ROOM, NO_BUBBLE),       # ルームの画面なのにチャット欄が読めない（止めずに「チャット欄が見つかりません」で待つ）
 }
 
 
@@ -109,7 +110,7 @@ class FakeMuMu:
     """
 
     def __init__(self, worker, stack, end=30.0, script=(), dumpsys=True, delay=0.0, traps=None, open_on_read=None,
-                 fail_every=0, open_on_touch=None):
+                 fail_every=0, open_on_touch=None, swipe_error=None, read_seconds=0.05):
         self.worker, self.stack, self.end, self.dumpsys, self.delay = worker, list(stack), end, dumpsys, delay
         self.script = sorted(script, key=lambda s: s[0])      # [(時刻, 画面を変える関数)]
         self.pending = []                                     # [(効く時刻, 操作, 位置)]
@@ -119,6 +120,8 @@ class FakeMuMu:
         self.open_on_touch = open_on_touch      # (時刻, 画面の名前) その時刻のあと、初めて積み重なりを読まれるか、なぞられる直前に開く
         self.fail_every = fail_every            # N回に1回、画面の読み取りがエラーになる（たまのエラー）
         self.window_size_calls = 0
+        self.swipe_error = swipe_error          # なぞる操作を送ると、この文のエラーになる（adb が受け付けないとき）
+        self.read_seconds = read_seconds        # 画面を1回読むのにかかる秒（MuMu が重いと長くなる）
 
     @property
     def top(self):
@@ -162,7 +165,7 @@ class FakeMuMu:
         self._settle()
 
     def dump_hierarchy(self, compressed=True):
-        CLOCK[0] += 0.05
+        CLOCK[0] += self.read_seconds
         self._settle()
         self.dumps.append(CLOCK[0])
         if CLOCK[0] > self.end:
@@ -215,6 +218,8 @@ class FakeMuMu:
             elif parts[3] == "tap":
                 self._press("tap", (int(parts[4]), int(parts[5])))
             elif parts[3] == "swipe":
+                if self.swipe_error:
+                    raise RuntimeError(self.swipe_error)
                 self.events.append(("swipe", self.top, CLOCK[0], int(parts[8]), (int(parts[4]), int(parts[5]))))
                 CLOCK[0] += int(parts[8]) / 1000      # 実物の input swipe も、なぞり終えるまで戻ってこない
         return ShellResult("")
@@ -254,7 +259,7 @@ def make_worker(package=GRAVITY, auto_scroll="1", settings=None):
 
 def run(stack, script=(), end=30.0, auto=True, package=GRAVITY, auto_scroll="1", dumpsys=True, queue_at=(),
         settings=None, delay=0.0, watch_foreground=False, pairs=(), traps=None, open_on_read=None, fail_every=0,
-        open_on_touch=None):
+        open_on_touch=None, swipe_error=None, read_seconds=0.05):
     """監視を end 秒（にせの時計）回す。queue_at=[(時刻, 文)] で手入力の送信を積む。pairs=[(検知ワード, 返信ワード)]"""
     CLOCK[0] = 0.0
     w, logs, notes, sent = make_worker(package, auto_scroll, settings)
@@ -264,7 +269,8 @@ def run(stack, script=(), end=30.0, auto=True, package=GRAVITY, auto_scroll="1",
             w.db.upsert_keyword(set_id, trigger, reply)
     w.is_running = True
     script = list(script) + [(t, (lambda text: lambda fake: w._manual_queue.append(text))(text)) for t, text in queue_at]
-    fake = FakeMuMu(w, stack, end, script, dumpsys, delay, traps, open_on_read, fail_every, open_on_touch)
+    fake = FakeMuMu(w, stack, end, script, dumpsys, delay, traps, open_on_read, fail_every, open_on_touch,
+                    swipe_error, read_seconds)
     w._connect_to_emulator = lambda: fake
     w._calculate_y_bounds = lambda d, y1, y2: (0, 960, 960)
     w._warn_if_target_app_not_foreground = lambda d: None
@@ -431,6 +437,69 @@ for screen, label in (("room", "ゲストの画面（吹き出しが x 86〜304�
     check(f"{label}: なぞり始めに押せる部品が無い", bool(swipes) and pressed == [], (len(swipes), pressed[:2], swipes[:1]))
 fake, logs, notes, sent, w = run(["main", "room_blocked"], settings={INTERVAL_KEY: "0.5", SWIPE_KEY: "0.05"}, end=10.0)
 check("なぞり始めの高さの横一列が全部押せる部品でふさがっていたら、なぞらない", fake.kinds("swipe") == [], fake.kinds("swipe")[:2])
+
+print("■ 自動スクロールをしなかったときは、理由をログに残す（2026-12-15 本人「自動スクロールされない時のログとか残すようにしてほしい」。"
+      "本人の設定は0.5秒ごと・とても速い。毎回書くと1分に120行になる）")
+FAST = {INTERVAL_KEY: "0.5", SWIPE_KEY: "0.05"}
+
+
+def scroll_lines(logs):
+    """自動スクロールをしなかった・再開したことの行（ルームの画面でないときの「止めます／再開します」は前からあるので数えない）"""
+    return [m for m in logs if "自動スクロール" in m and "音声ルームの画面" not in m and "切り替えました" not in m]
+
+
+def count_in(pattern, lines):
+    hits = [int(m.group(1)) for m in (re.search(pattern, line) for line in lines) if m]
+    return max(hits) if hits else 0
+
+
+fake, logs, notes, sent, w = run(["main", "room"], settings=FAST, end=130.0)
+check("なぞれているあいだは、ログを増やさない", len(fake.kinds("swipe")) > 100 and scroll_lines(logs) == [], scroll_lines(logs)[:3])
+
+fake, logs, notes, sent, w = run(["main", "room_blocked"], settings=FAST, end=130.0, script=[(70.0, replace_top("room"))])
+lines = scroll_lines(logs)
+check("なぞらなかった理由が出る（なぞり始めの高さの横一列に、押せる部品の無い所が無い）",
+      any("しませんでした" in m and "押せる部品" in m for m in lines), lines[:3])
+check("毎回は書かない（70秒で130回ほどなぞらなくても、数行）", 0 < len(lines) <= 5, (len(lines), lines[:6]))
+check("1分ごとのまとめに、なぞらなかった回数が出る", count_in(r"なぞらなかった (\d+)回", lines) >= 100, lines)
+resumed = [m for m in lines if "再開" in m]
+check("なぞれるようになったら「再開しました」と、なぞれなかった回数を書く",
+      len(resumed) == 1 and count_in(r"(\d+)回なぞれませんでした", resumed) >= 100, resumed)
+swipes = fake.kinds("swipe")
+check("なぞれる画面になったら、またなぞる", bool(swipes) and swipes[0][2] >= 70.0, swipes[:1])
+
+fake, logs, notes, sent, w = run(["main", "room"], auto_scroll="0", end=130.0)
+lines = scroll_lines(logs)
+check("自動スクロールが OFF なら、そのことを1回だけ書く（本人が選んだことなので、まとめは出さない）",
+      len(lines) == 1 and "OFF" in lines[0] and fake.kinds("swipe") == [], lines)
+
+ERROR = "java.lang.SecurityException: Injecting to another application requires INJECT_EVENTS permission"
+fake, logs, notes, sent, w = run(["main", "room"], settings=FAST, end=130.0, swipe_error=ERROR)
+lines = scroll_lines(logs)
+failures = [m for m in logs if "INJECT_EVENTS" in m]
+check("なぞる操作を送れなかったら、エラーの中身を書く", any("INJECT_EVENTS" in m for m in lines), lines[:2])
+check("送れなかった回は、なぞった回に数えない（まとめに、なぞらなかった回数が出る）",
+      count_in(r"なぞらなかった (\d+)回", lines) >= 100 and count_in(r"なぞった (\d+)回", lines) == 0, lines)
+check("送れなかったことを、なぞるたびには書かない（前は1回ごとに1行。0.5秒ごとなら1分に120行）",
+      0 < len(failures) <= 5, (len(failures), failures[:2]))
+check("監視は止まらない", not any(m.startswith("❌") for m in logs), [m for m in logs if m.startswith("❌")][:2])
+
+fake, logs, notes, sent, w = run(["main", "room"], settings=FAST, end=130.0, read_seconds=3.0)
+slow = [m for m in logs if "画面を1回読むのに" in m]
+check("画面を1回読むのに長くかかったら書く（読んでいるあいだはなぞれない）", bool(slow) and "3.0秒" in slow[0], slow[:1])
+check("画面の読み取りが遅いことは、1分に1回まで", 1 <= len(slow) <= 3, len(slow))
+
+print("■ 止めているあいだも、ときどき「まだ止めている」と書く（2026-12-14 は「止めます」から「再開します」まで8時間半、"
+      "そのあいだに自動スクロールのことは何も出ていなかった）")
+fake, logs, notes, sent, w = run(["main", "room"], end=1500.0, script=[(5.0, open_screen("other")), (1300.0, close_top)])
+reminders = [m for m in logs if "まだ" in m and "止めています" in m]
+check("ルームの画面でないあいだ、10分ごとに「まだ止めている」と書く（止めたのが5秒あまり → 10分あまり・20分あまり）",
+      len(reminders) == 2, reminders)
+resumed = [m for m in logs if "自動スクロールと入力を再開します" in m]
+check("再開したときに、止めていた長さを書く（21分あまり）", len(resumed) == 1 and "21分" in resumed[0], resumed)
+fake, logs, notes, sent, w = run(["main", "room_nochat"], end=1300.0)
+reminders = [m for m in logs if "まだ" in m and "チャット欄" in m]
+check("チャット欄が見つからないあいだも、10分ごとに「まだ止めている」と書く", len(reminders) == 2, reminders)
 
 print("■ 入力の直前にルームの外と分かった周回は、なぞらない（開く時刻を0.05秒ずつずらす。2026-11-14 見直し）")
 # 0.2秒ごとになぞる設定で、手入力を積んだ直後に読むときにミニプロフィールが開く。見張り（周回の始め）の読み取りに
